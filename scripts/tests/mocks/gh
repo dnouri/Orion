@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Mock gh: records each call, then answers run list, run download, and
+# attestation verify.
+#
+#   MOCK_GH_RUN_LIST_JSON        JSON printed for "gh run list"
+#   MOCK_GH_RUN_LIST_EXIT        exit code for "gh run list"
+#   MOCK_GH_RUN_DOWNLOAD_EXIT    exit code for "gh run download"
+#   MOCK_GH_RUN_DOWNLOAD_APKS    file names written into --dir
+#   MOCK_GH_ATTESTATION_EXIT     exit code for "gh attestation verify"
+set -u
+printf 'gh %s\n' "$*" >> "${MOCK_LOG:?}/gh.log"
+
+if [ "${1:-}" = "run" ] && [ "${2:-}" = "list" ]; then
+  printf '%s\n' "${MOCK_GH_RUN_LIST_JSON:-[]}"
+  exit "${MOCK_GH_RUN_LIST_EXIT:-0}"
+fi
+
+if [ "${1:-}" = "run" ] && [ "${2:-}" = "download" ]; then
+  dir=""
+  args=("$@")
+  i=0
+  while [ "$i" -lt "$#" ]; do
+    if [ "${args[$i]}" = "--dir" ]; then
+      dir="${args[$((i + 1))]}"
+    fi
+    i=$((i + 1))
+  done
+  if [ -n "$dir" ] && [ "${MOCK_GH_RUN_DOWNLOAD_EXIT:-0}" -eq 0 ]; then
+    for name in ${MOCK_GH_RUN_DOWNLOAD_APKS:-}; do
+      printf 'gh-artifact-apk %s\n' "$name" > "$dir/$name"
+    done
+  fi
+  exit "${MOCK_GH_RUN_DOWNLOAD_EXIT:-0}"
+fi
+
+if [ "${1:-}" = "attestation" ] && [ "${2:-}" = "verify" ]; then
+  exit "${MOCK_GH_ATTESTATION_EXIT:-0}"
+fi
+
+exit 0

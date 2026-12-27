@@ -1,110 +1,186 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# update-orion.sh - installiert die native Stellar-Orion-APK.
+# update-orion-apk.sh - install a verified Stellar Orion APK on Android.
 #
-# Aufruf:
-#   update-orion.sh                      -> ~/storage/downloads/stellar-orion-native-apk.zip
-#   update-orion.sh <pfad/zum.zip>       -> beliebige Zip-Datei
-#   update-orion.sh <pfad/zur.apk>       -> bereits entpackte APK-Datei
-#   update-orion.sh --ci                 -> APK direkt aus dem letzten erfolgreichen
-#                                          GitHub-Actions-Build laden (braucht `gh`
-#                                          mit Anmeldung: gh auth login)
-#   CLEAN=1 update-orion.sh              -> VORHER alte App komplett deinstallieren
-#                                          (inkl. Spielstaende), danach zum Installieren
-#                                          erneut ohne CLEAN ausfuehren.
-#
-# Hinweis: Android verlangt aus Sicherheitsgruenden eine Bestaetigung auf dem
-# Bildschirm (Deinstallation und/oder Installation). Ohne Root nicht abstellbar.
+# Verifies the APK digest (local mode), package ID, signer fingerprint,
+# and CI attestation, then requests the normal Android installer. Android
+# asks the user to confirm the install on screen.
 
 set -eu
 
-ZIP_NAME="stellar-orion-native-apk.zip"
-ARTIFACT="stellar-orion-native-apk"
+REPO="dnouri/Orion"
+HOST="github.com"
 WORKFLOW="build.yml"
-REPO="Herbertkickelt/Orion"
+WORKFLOW_PATH=".github/workflows/build.yml"
+SIGNED_ARTIFACT="stellar-orion-native-apk"
 PKG="com.stellarorion.strategy"
-APK_PATH="$HOME/apps/orion/orion-latest.apk"
+STAGE_DIR="$HOME/apps/orion"
+STAGED_APK=""
 
-command -v termux-open >/dev/null 2>&1 || { echo "FEHLER: termux-tools fehlt: pkg install termux-tools"; exit 1; }
+usage() {
+    cat <<'EOF'
+Usage:
+  update-orion-apk.sh <apk-file>
+  update-orion-apk.sh --ci <full 40-character commit SHA>
 
-TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+Both modes request the normal Android installer, and you confirm the install
+on screen. On any verification failure the script exits nonzero without
+requesting the installer. It never uninstalls an app, grants runtime
+permissions, downgrades, or copies the APK to shared Downloads.
 
-# --- Quelle ermitteln ------------------------------------------------------------
-APK=""
-if [ "$#" -ge 1 ] && [ "$1" = "--ci" ]; then
-    command -v gh >/dev/null 2>&1 || { echo "FEHLER: gh fehlt: pkg install gh"; exit 1; }
-    RUN=$(gh run list --repo "$REPO" --workflow "$WORKFLOW" --branch main --status success \
-          --limit 1 --json databaseId,headSha -q '.[0] | "\(.databaseId) \(.headSha)"') \
-        || { echo "FEHLER: kein erfolgreicher Build abrufbar (gh auth login?)."; exit 1; }
-    RUN_ID=${RUN% *}
-    RUN_SHA=${RUN#* }
-    echo "==> Build: Run $RUN_ID (Commit $(echo "$RUN_SHA" | cut -c1-7))"
-    gh run download --repo "$REPO" "$RUN_ID" --name "$ARTIFACT" --dir "$TMP" \
-        || { echo "FEHLER: Artifact $ARTIFACT konnte nicht geladen werden."; exit 1; }
-elif [ "$#" -ge 1 ]; then
-    SRC="$1"
-    if [ ! -f "$SRC" ]; then echo "FEHLER: $SRC nicht gefunden."; exit 1; fi
-    case "$SRC" in
-        *.apk) cp "$SRC" "$TMP/orion.apk" ;;
-        *)
-            command -v unzip >/dev/null 2>&1 || { echo "FEHLER: unzip fehlt: pkg install unzip"; exit 1; }
-            unzip -t "$SRC" >/dev/null 2>&1 || { echo "FEHLER: Zip ist beschaedigt: $SRC"; exit 1; }
-            echo "==> Zip: $SRC"
-            unzip -q -o "$SRC" -d "$TMP"
-            ;;
-    esac
-else
-    ZIP=""
-    for DIR in "$HOME/storage/downloads" "$HOME/downloads"; do
-        if [ -f "$DIR/$ZIP_NAME" ]; then ZIP="$DIR/$ZIP_NAME"; break; fi
-    done
-    if [ -z "$ZIP" ]; then
-        echo "FEHLER: $ZIP_NAME nicht gefunden."
-        echo "Erwartet:  ~/storage/downloads/$ZIP_NAME"
-        echo "Oder:      update-orion.sh <pfad.zip|pfad.apk> | update-orion.sh --ci"
-        exit 1
+Local APK:
+  ORION_APK_SHA256          required. Expected SHA-256 of the APK file,
+                            64 hex characters.
+  ORION_SIGNER_CERT_SHA256  required. Expected SHA-256 of the signer
+                            certificate, 64 hex characters.
+  Verifies the file digest, the package ID com.stellarorion.strategy,
+  and exactly one signer with the pinned fingerprint.
+
+CI (--ci):
+  ORION_SIGNER_CERT_SHA256  required, as above.
+  Downloads the signed artifact "stellar-orion-native-apk" from the
+  successful workflow_dispatch run of .github/workflows/build.yml at the
+  given commit in dnouri/Orion. Verifies the GitHub artifact attestation
+  (host, repository, signer workflow, commit), the package ID, and the
+  signer.
+
+Tools (Termux):
+  pkg install termux-tools apksigner aapt coreutils
+  For --ci also: pkg install gh jq, then gh auth login.
+
+If an installed version has a different signer, Android rejects the
+update and keeps the installed app and its data.
+EOF
+}
+
+die() {
+    if [ -n "$STAGED_APK" ]; then
+        rm -f "$STAGED_APK"
     fi
-    command -v unzip >/dev/null 2>&1 || { echo "FEHLER: unzip fehlt: pkg install unzip"; exit 1; }
-    unzip -t "$ZIP" >/dev/null 2>&1 || { echo "FEHLER: Zip ist beschaedigt: $ZIP"; exit 1; }
-    echo "==> Zip: $ZIP"
-    unzip -q -o "$ZIP" -d "$TMP"
+    echo "error: $*" >&2
+    exit 1
+}
+
+require_tool() {
+    command -v "$1" >/dev/null 2>&1 || die "$1 is required ($2)"
+}
+
+# Print $1 lowercased after checking it is exactly $2 hex characters.
+normalize_hex() {
+    case "$1" in
+        "" | *[!0-9a-fA-F]*) die "$3 must be $2 hexadecimal characters" ;;
+    esac
+    [ "${#1}" -eq "$2" ] || die "$3 must be exactly $2 hexadecimal characters"
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+case "${1:-}" in
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    --ci)
+        [ "$#" -eq 2 ] || { echo "error: --ci needs one full 40-character commit SHA" >&2; usage >&2; exit 2; }
+        MODE=ci
+        COMMIT=$(normalize_hex "$2" 40 "commit SHA")
+        ;;
+    "")
+        usage >&2
+        exit 2
+        ;;
+    -*)
+        usage >&2
+        exit 2
+        ;;
+    *)
+        [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+        MODE=local
+        SRC=$1
+        ;;
+esac
+
+[ -n "${ORION_SIGNER_CERT_SHA256:-}" ] || die "ORION_SIGNER_CERT_SHA256 (64 hex characters) is required"
+SIGNER=$(normalize_hex "$ORION_SIGNER_CERT_SHA256" 64 "ORION_SIGNER_CERT_SHA256")
+
+if [ "$MODE" = local ]; then
+    [ -n "${ORION_APK_SHA256:-}" ] || die "ORION_APK_SHA256 (64 hex characters) is required for a local APK install"
+    APK_SHA256=$(normalize_hex "$ORION_APK_SHA256" 64 "ORION_APK_SHA256")
 fi
 
-# --- APK aus den geladenen Dateien waehlen --------------------------------------------
-set -- "$TMP"/*.apk "$TMP"/*/*.apk "$TMP"/*/*/*.apk
-for f in "$@"; do
-    if [ -f "$f" ]; then APK="$f"; break; fi
-done
-[ -n "$APK" ] || { echo "FEHLER: Keine .apk-Datei gefunden."; exit 1; }
+require_tool termux-open "pkg install termux-tools"
+require_tool apksigner "pkg install apksigner"
+require_tool aapt "pkg install aapt"
+require_tool sha256sum "pkg install coreutils"
 
-mkdir -p "$HOME/apps/orion"
-cp "$APK" "$APK_PATH"
-echo "==> APK bereitgestellt: $APK_PATH ($(du -h "$APK_PATH" | cut -f1))"
-echo "==> App-Paket: $PKG"
+if [ "$MODE" = ci ]; then
+    require_tool gh "pkg install gh"
+    require_tool jq "pkg install jq"
 
-# --- Optional: alte App inkl. Daten entfernen ---------------------------------------
-if [ "${CLEAN:-0}" = "1" ]; then
-    echo "==> Oeffne Deinstallation (auf dem Geraet bestaetigen)..."
-    am start -a android.intent.action.DELETE -d "package:$PKG" >/dev/null 2>&1 || true
-    echo ""
-    echo "==> Nach der bestaetigten Deinstallation erneut ausfuehren (ohne CLEAN=1),"
-    echo "    um die neue Version zu installieren."
-    exit 0
+    runs=$(gh run list --repo "$HOST/$REPO" --workflow "$WORKFLOW" --event workflow_dispatch \
+        --status success --commit "$COMMIT" --limit 20 --json databaseId,headSha) \
+        || die "gh run list failed for $REPO (gh auth login?)"
+    run_id=$(printf '%s\n' "$runs" | jq -r --arg commit "$COMMIT" \
+        '[.[] | select(.headSha == $commit)] | max_by(.databaseId) | .databaseId // empty') \
+        || die "could not read the run list for commit $COMMIT"
+    [ -n "$run_id" ] || die "no successful workflow_dispatch run of $WORKFLOW_PATH at commit $COMMIT in $REPO"
+
+    TMP=$(mktemp -d)
+    trap 'rm -rf "$TMP"' EXIT
+    gh run download "$run_id" --repo "$HOST/$REPO" --name "$SIGNED_ARTIFACT" --dir "$TMP" \
+        || die "could not download artifact $SIGNED_ARTIFACT from run $run_id"
+
+    found=0
+    for f in "$TMP"/*; do
+        [ -f "$f" ] || continue
+        found=$((found + 1))
+        SRC=$f
+    done
+    [ "$found" -eq 1 ] || die "expected exactly one APK in the artifact, found $found"
+    case "$SRC" in
+        *.apk) ;;
+        *) die "$(basename "$SRC") from the artifact is not an APK" ;;
+    esac
+    echo "==> Downloaded $SIGNED_ARTIFACT from run $run_id (commit $COMMIT)"
+else
+    [ -f "$SRC" ] || die "$SRC is not a regular file"
 fi
 
-# --- Installation: Android ersetzt die alte Version automatisch ---------------------
-echo "==> Starte Android-Installer (auf dem Geraet 'Installieren' bestaetigen)..."
-termux-open --content-type application/vnd.android.package-archive "$APK_PATH" || true
+mkdir -p "$STAGE_DIR" || die "could not create the staging directory $STAGE_DIR"
+# Android may still be reading a staged file from an install prompt opened
+# earlier today, so only remove staged files older than a day.
+find "$STAGE_DIR" -name 'orion-*.apk' -type f -mtime +0 -exec rm -f {} \; 2>/dev/null || true
+STAGED_APK="$STAGE_DIR/orion-$$.apk"
+# cp would follow a symlink planted at this path; remove it first.
+rm -f "$STAGED_APK"
+cp "$SRC" "$STAGED_APK" || die "could not stage the APK at $STAGED_APK"
+echo "==> Staged: $STAGED_APK"
 
-# Fallback: Kopie in den gemeinsamen Download-Ordner (installierbar per Dateimanager)
-if [ -d "$HOME/storage/downloads" ]; then
-    cp "$APK_PATH" "$HOME/storage/downloads/orion-latest.apk"
-    echo "    Manuelle Alternative: Downloads/orion-latest.apk im Dateimanager antippen."
+if [ "$MODE" = local ]; then
+    actual=$(sha256sum "$STAGED_APK" | cut -d' ' -f1)
+    [ "$actual" = "$APK_SHA256" ] || die "APK digest mismatch: expected $APK_SHA256, got $actual"
+    echo "==> Digest verified"
 fi
 
-echo "==> WICHTIG: Oeffnet sich KEIN Installer, fehlt Termux die Berechtigung"
-echo "    'Unbekannte Apps installieren':"
-echo "    Einstellungen -> Apps -> Termux -> Unbekannte Apps installieren -> erlauben,"
-echo "    danach dieses Script erneut ausfuehren."
-echo "==> Nach der Installation pruefen:  pm list packages com.stellarorion"
-echo "==> FERTIG."
+badging=$(aapt dump badging "$STAGED_APK" 2>/dev/null) || die "aapt failed to read the package ID from $STAGED_APK"
+package=$(printf '%s\n' "$badging" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)
+[ "$package" = "$PKG" ] || die "package mismatch: expected $PKG, got ${package:-<none>}"
+echo "==> Package verified: $PKG"
+
+certs=$(apksigner verify --print-certs "$STAGED_APK" 2>&1) || die "apksigner rejected $STAGED_APK"
+# Only "Signer #N" lines count; a source stamp prints its own digest line.
+# grep -c prints 0 and exits 1 when nothing matches; the check below handles 0.
+signer_count=$(printf '%s\n' "$certs" | grep -c '^Signer #[0-9][0-9]* certificate SHA-256 digest:') || true
+[ "$signer_count" -eq 1 ] || die "expected exactly one signer, found $signer_count"
+actual_signer=$(printf '%s\n' "$certs" | sed -n 's/^Signer #[0-9][0-9]* certificate SHA-256 digest: //p' | head -n 1 | tr '[:upper:]' '[:lower:]')
+[ "$actual_signer" = "$SIGNER" ] || die "signer fingerprint mismatch: expected $SIGNER, got $actual_signer"
+echo "==> Signer verified (one signer, pinned fingerprint)"
+
+if [ "$MODE" = ci ]; then
+    gh attestation verify "$STAGED_APK" --repo "$REPO" --hostname "$HOST" \
+        --signer-workflow "$HOST/$REPO/$WORKFLOW_PATH" --source-digest "$COMMIT" \
+        || die "artifact attestation verification failed for commit $COMMIT"
+    echo "==> Attestation verified (host, repository, signer workflow, commit)"
+fi
+
+termux-open --content-type application/vnd.android.package-archive "$STAGED_APK" \
+    || die "could not request the Android installer: allow Termux to install unknown apps, then run the script again"
+echo "==> Installer requested. Confirm the install on screen."

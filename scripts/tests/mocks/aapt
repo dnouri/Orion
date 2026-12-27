@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Mock aapt: records the call, then prints the first badging line like the
+# real "aapt dump badging". MOCK_AAPT_PACKAGE controls the package name.
+set -u
+printf 'aapt %s\n' "$*" >> "${MOCK_LOG:?}/aapt.log"
+exit_code="${MOCK_AAPT_EXIT:-0}"
+if [ "$exit_code" -ne 0 ]; then
+  exit "$exit_code"
+fi
+printf "package: name='%s' versionCode='1' versionName='0.1'\n" \
+  "${MOCK_AAPT_PACKAGE:-com.stellarorion.strategy}"
+exit 0

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Mock apksigner: records the call, then prints signer certificates like the
+# real "apksigner verify --print-certs". MOCK_APKSIGNER_SIGNERS controls how
+# many signers appear, MOCK_APKSIGNER_CERT_SHA256 the certificate digest.
+# MOCK_APKSIGNER_SOURCE_STAMP adds a source-stamp digest line, which the
+# script must not count as a second signer.
+set -u
+printf 'apksigner %s\n' "$*" >> "${MOCK_LOG:?}/apksigner.log"
+exit_code="${MOCK_APKSIGNER_EXIT:-0}"
+if [ "$exit_code" -ne 0 ]; then
+  exit "$exit_code"
+fi
+signers="${MOCK_APKSIGNER_SIGNERS:-1}"
+digest="${MOCK_APKSIGNER_CERT_SHA256:?set MOCK_APKSIGNER_CERT_SHA256}"
+i=1
+while [ "$i" -le "$signers" ]; do
+  printf 'Signer #%d certificate DN: CN=StellarOrion Release, OU=Mobile, O=StellarOrion, C=US\n' "$i"
+  printf 'Signer #%d certificate SHA-256 digest: %s\n' "$i" "$digest"
+  i=$((i + 1))
+done
+if [ -n "${MOCK_APKSIGNER_SOURCE_STAMP:-}" ]; then
+  printf 'Source stamp signer certificate SHA-256 digest: %s\n' "$MOCK_APKSIGNER_SOURCE_STAMP"
+fi
+printf 'Number of signers: %d\n' "$signers"
+exit 0

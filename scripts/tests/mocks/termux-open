@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Mock termux-open: records the call, then exits with MOCK_TERMUX_OPEN_EXIT.
+set -u
+printf 'termux-open %s\n' "$*" >> "${MOCK_LOG:?}/termux-open.log"
+exit "${MOCK_TERMUX_OPEN_EXIT:-0}"
