@@ -7,101 +7,140 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    outputs:
+      unsigned_artifact_id: ${{ steps.unsigned-apk.outputs.artifact-id }}
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        persist-credentials: false
 
     - name: Set up JDK 17
-      uses: actions/setup-java@v4
+      uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
       with:
         distribution: 'temurin'
         java-version: '17'
 
     - name: Set up Gradle 8.9
-      uses: gradle/actions/setup-gradle@v4
+      uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1
       with:
         gradle-version: '8.9'
 
-    - name: Cache Release Signing Keystore
-      uses: actions/cache@v4
-      with:
-        path: ~/.android/stellar-release.jks
-        key: stellar-orion-release-jks-v1
-        restore-keys: |
-          stellar-orion-release-jks-
+    - name: Build unsigned release APK
+      run: gradle :app:assembleRelease --no-daemon
 
-    - name: Ensure Consistent Release Keystore Exists
+    - name: Upload unsigned APK
+      id: unsigned-apk
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: stellar-orion-native-unsigned-apk
+        path: app/build/outputs/apk/release/app-release-unsigned.apk
+        if-no-files-found: error
+
+  sign-release-apk:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: build-apk
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      id-token: write
+      attestations: write
+
+    steps:
+    - name: Download this run's unsigned APK
+      if: needs.build-apk.outputs.unsigned_artifact_id != ''
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        artifact-ids: ${{ needs.build-apk.outputs.unsigned_artifact_id }}
+        path: ${{ runner.temp }}/unsigned-apk
+
+    - name: Align, sign, and verify release APK
+      shell: bash
       env:
         STELLAR_KEYSTORE_BASE64: ${{ secrets.STELLAR_KEYSTORE_BASE64 }}
+        STELLAR_KEYSTORE_PASSWORD: ${{ secrets.STELLAR_KEYSTORE_PASSWORD }}
+        STELLAR_KEY_PASSWORD: ${{ secrets.STELLAR_KEY_PASSWORD }}
+        STELLAR_KEY_ALIAS: ${{ secrets.STELLAR_KEY_ALIAS }}
       run: |
-        mkdir -p ~/.android
-        if [ -n "$STELLAR_KEYSTORE_BASE64" ]; then
-          echo "$STELLAR_KEYSTORE_BASE64" | base64 -d > ~/.android/stellar-release.jks
-        elif [ ! -f ~/.android/stellar-release.jks ]; then
-          keytool -genkeypair -v \
-            -keystore ~/.android/stellar-release.jks \
-            -storepass stellar_orion_2026 \
-            -alias stellar_release_key \
-            -keypass stellar_orion_2026 \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=StellarOrion Release,OU=Mobile,O=StellarOrion,C=US"
+        : "${STELLAR_KEYSTORE_BASE64:?Set the release environment secret}"
+        : "${STELLAR_KEYSTORE_PASSWORD:?Set the release environment secret}"
+        : "${STELLAR_KEY_PASSWORD:?Set the release environment secret}"
+        : "${STELLAR_KEY_ALIAS:?Set the release environment secret}"
+
+        build_tools="$ANDROID_HOME/build-tools/35.0.0"
+        unsigned_apk="$RUNNER_TEMP/unsigned-apk/app-release-unsigned.apk"
+        signed_apk="$RUNNER_TEMP/stellar-orion-4x-native.apk"
+        if [[ ! -f "$unsigned_apk" || -L "$unsigned_apk" ]]; then
+          echo 'Expected an unsigned APK from this run' >&2
+          exit 1
         fi
 
-    - name: Clean Stale Outputs & Build Native Release APK
-      run: |
-        rm -rf app/build/outputs/apk/release/*.apk
-        gradle :app:assembleRelease --no-daemon
+        umask 077
+        signing_dir=$(mktemp -d "$RUNNER_TEMP/signing.XXXXXXXX")
+        trap 'rm -rf -- "$signing_dir"' EXIT
+        keystore="$signing_dir/release.keystore"
+        aligned_apk="$signing_dir/aligned.apk"
+        printf '%s' "$STELLAR_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+        unset STELLAR_KEYSTORE_BASE64
 
-    - name: Page-Align (.so) and Sign APK (v1 + v2 + v3)
-      run: |
-        SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-        BUILD_TOOLS=$(find "$SDK_DIR/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
-        UNSIGNED_APK=$(find app/build/outputs/apk/release -maxdepth 1 -name "*-unsigned.apk" | head -n 1)
-        if [ -z "$UNSIGNED_APK" ]; then
-          UNSIGNED_APK=$(find app/build/outputs/apk/release -maxdepth 1 -name "*.apk" | head -n 1)
-        fi
-        ALIGNED_APK="app/build/outputs/apk/release/app-release-aligned.apk"
-        SIGNED_APK="app/build/outputs/apk/release/stellar-orion-4x-native.apk"
-        rm -f "$ALIGNED_APK" "$SIGNED_APK"
-        "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
-        "$BUILD_TOOLS/apksigner" sign \
-          --ks ~/.android/stellar-release.jks \
-          --ks-key-alias stellar_release_key \
-          --ks-pass pass:stellar_orion_2026 \
-          --key-pass pass:stellar_orion_2026 \
+        "$build_tools/zipalign" -P 16 -f 4 "$unsigned_apk" "$aligned_apk"
+        "$build_tools/apksigner" sign \
+          --ks "$keystore" \
+          --ks-key-alias "$STELLAR_KEY_ALIAS" \
+          --ks-pass env:STELLAR_KEYSTORE_PASSWORD \
+          --key-pass env:STELLAR_KEY_PASSWORD \
           --min-sdk-version 24 \
           --v1-signing-enabled true \
           --v2-signing-enabled true \
           --v3-signing-enabled true \
-          --out "$SIGNED_APK" \
-          "$ALIGNED_APK"
-        "$BUILD_TOOLS/zipalign" -c -p 4 "$SIGNED_APK"
-        "$BUILD_TOOLS/apksigner" verify --min-sdk-version 24 --verbose --print-certs "$SIGNED_APK"
-        "$BUILD_TOOLS/aapt2" dump badging "$SIGNED_APK" | head -n 45
+          --v4-signing-enabled false \
+          --out "$signed_apk" \
+          "$aligned_apk"
+        rm -f -- "$keystore"
+        unset STELLAR_KEYSTORE_PASSWORD STELLAR_KEY_PASSWORD STELLAR_KEY_ALIAS
 
-    - name: Upload Signed Native APK Artifact
-      uses: actions/upload-artifact@v4
+        "$build_tools/zipalign" -c -P 16 4 "$signed_apk"
+        "$build_tools/apksigner" verify --min-sdk-version 24 --verbose --print-certs "$signed_apk"
+        package_name=$("$build_tools/aapt2" dump packagename "$signed_apk")
+        if [[ "$package_name" != com.stellarorion.strategy ]]; then
+          echo 'Expected APK package com.stellarorion.strategy' >&2
+          exit 1
+        fi
+
+    - name: Attest the signed APK
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+      with:
+        subject-path: ${{ runner.temp }}/stellar-orion-4x-native.apk
+
+    - name: Upload signed APK for the installer
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
         name: stellar-orion-native-apk
-        path: app/build/outputs/apk/release/stellar-orion-4x-native.apk
+        path: ${{ runner.temp }}/stellar-orion-4x-native.apk
+        if-no-files-found: error
 
   build-desktop-server:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        persist-credentials: false
 
     - name: Set up JDK 17
-      uses: actions/setup-java@v4
+      uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
       with:
         distribution: 'temurin'
         java-version: '17'
 
     - name: Set up Gradle 8.9
-      uses: gradle/actions/setup-gradle@v4
+      uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1
       with:
         gradle-version: '8.9'
 
@@ -113,7 +152,7 @@ jobs:
         cp server/build/libs/server*.jar dist-crossplatform/stellar-orion-relay-server.jar
 
     - name: Upload Linux / Windows / Relay Server Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       with:
         name: stellar-orion-crossplatform-desktop-server
         path: dist-crossplatform/
