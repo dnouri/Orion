@@ -13,8 +13,7 @@ WORKFLOW="build.yml"
 WORKFLOW_PATH=".github/workflows/build.yml"
 SIGNED_ARTIFACT="stellar-orion-native-apk"
 PKG="com.stellarorion.strategy"
-STAGE_DIR="$HOME/apps/orion"
-STAGED_APK=""
+STAGE_DIR=""
 
 usage() {
     cat <<'EOF'
@@ -26,6 +25,18 @@ Both modes request the normal Android installer, and you confirm the install
 on screen. On any verification failure the script exits nonzero without
 requesting the installer. It never uninstalls an app, grants runtime
 permissions, downgrades, or copies the APK to shared Downloads.
+
+Staging:
+  Each run stages a private copy of the APK in a fresh, unpredictable
+directory under $HOME/apps/orion and verifies that copy, so the bytes
+Android later opens are the bytes that were checked. The staged file is
+kept after the install request, because Android opens it by path once
+the installer runs. This relies on $HOME being Termux's app-private
+home; the script requires $HOME and the staging path to resolve to
+exactly their stated paths, so a symlinked home, staging directory, or
+parent component (for example, a link into shared storage) is rejected
+before anything is copied. Staging directories older than a day are
+removed before the next run stages its APK.
 
 Local APK:
   ORION_APK_SHA256          required. Expected SHA-256 of the APK file,
@@ -53,8 +64,8 @@ EOF
 }
 
 die() {
-    if [ -n "$STAGED_APK" ]; then
-        rm -f "$STAGED_APK"
+    if [ -n "$STAGE_DIR" ]; then
+        rm -rf "$STAGE_DIR"
     fi
     echo "error: $*" >&2
     exit 1
@@ -144,14 +155,19 @@ else
     [ -f "$SRC" ] || die "$SRC is not a regular file"
 fi
 
-mkdir -p "$STAGE_DIR" || die "could not create the staging directory $STAGE_DIR"
+resolved_home=$(cd "$HOME" && pwd -P) || die "could not resolve \$HOME to a real directory"
+[ "$resolved_home" = "$HOME" ] || die "\$HOME resolves to $resolved_home, not to itself; refusing a redirected staging root"
+STAGE_PARENT="$HOME/apps/orion"
+mkdir -p "$STAGE_PARENT" || die "could not create the staging directory $STAGE_PARENT"
+resolved_stage=$(cd "$STAGE_PARENT" && pwd -P) || die "could not resolve the staging directory $STAGE_PARENT"
+[ "$resolved_stage" = "$STAGE_PARENT" ] || die "the staging directory $HOME/apps/orion resolves to $resolved_stage; refusing to stage through a symlinked path"
 # Android may still be reading a staged file from an install prompt opened
-# earlier today, so only remove staged files older than a day.
-find "$STAGE_DIR" -name 'orion-*.apk' -type f -mtime +0 -exec rm -f {} \; 2>/dev/null || true
-STAGED_APK="$STAGE_DIR/orion-$$.apk"
-# cp would follow a symlink planted at this path; remove it first.
-rm -f "$STAGED_APK"
+# earlier today, so only remove staging directories older than a day.
+find "$STAGE_PARENT" -maxdepth 1 -name 'orion.*' -mtime +0 -exec rm -rf {} \; 2>/dev/null || true
+STAGE_DIR=$(mktemp --directory "$STAGE_PARENT/orion.XXXXXXXXXX") || die "could not allocate a private staging directory in $STAGE_PARENT"
+STAGED_APK="$STAGE_DIR/orion.apk"
 cp "$SRC" "$STAGED_APK" || die "could not stage the APK at $STAGED_APK"
+chmod 600 "$STAGED_APK" || die "could not make the staged APK private at $STAGED_APK"
 echo "==> Staged: $STAGED_APK"
 
 if [ "$MODE" = local ]; then

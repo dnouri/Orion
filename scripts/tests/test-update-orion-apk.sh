@@ -150,7 +150,7 @@ expect_log_pattern() {
 }
 
 staged_apk() {
-  ls "$HOME"/apps/orion/orion-*.apk 2>/dev/null | head -n 1
+  ls "$HOME"/apps/orion/*/orion.apk 2>/dev/null | head -n 1
 }
 
 expect_staged_equals() {
@@ -173,12 +173,38 @@ expect_staged_contains() {
   fi
 }
 
-expect_staged_absent() {
-  if [ -z "$(staged_apk)" ]; then
+expect_staging_cleaned() {
+  if [ -z "$(ls -A "$HOME/apps/orion" 2>/dev/null)" ]; then
     report_pass "$1"
   else
     report_fail "$1"
   fi
+}
+
+expect_staged_dir_mode() {
+  local staged mode
+  staged="$(staged_apk)"
+  mode="$(stat -c %a "$(dirname "$staged")" 2>/dev/null)"
+  if [ "$mode" = "$1" ]; then
+    report_pass "$2"
+  else
+    report_fail "$2 (mode ${mode:-none}, want $1)"
+  fi
+}
+
+expect_staged_file_mode() {
+  local staged mode
+  staged="$(staged_apk)"
+  mode="$(stat -c %a "$staged" 2>/dev/null)"
+  if [ "$mode" = "$1" ]; then
+    report_pass "$2"
+  else
+    report_fail "$2 (mode ${mode:-none}, want $1)"
+  fi
+}
+
+last_opened_path() {
+  tail -n 1 "$MOCK_LOG/termux-open.log" 2>/dev/null | awk '{print $NF}'
 }
 
 expect_no_log() {
@@ -199,6 +225,14 @@ expect_downloads_empty() {
 
 expect_file_absent() {
   if [ ! -e "$1" ]; then
+    report_pass "$2"
+  else
+    report_fail "$2"
+  fi
+}
+
+expect_file_present() {
+  if [ -f "$1" ]; then
     report_pass "$2"
   else
     report_fail "$2"
@@ -292,8 +326,12 @@ expect_exit 0 "local install of a verified APK exits 0"
 expect_out "Installer requested" "local install reports the installer was requested"
 expect_out_not "FEHLER" "local install reports no German error text"
 expect_log termux-open.log "application/vnd.android.package-archive" "local install opens the APK as an Android package"
-expect_log_pattern termux-open.log "apps/orion/orion-[0-9]+\\.apk$" "local install requests the staged APK"
+expect_log_pattern termux-open.log "apps/orion/orion\\.[0-9A-Za-z]+/orion\\.apk$" "local install requests the staged APK"
 expect_staged_equals "$SB/fixture.apk" "the staged APK is the verified file"
+expect_staged_dir_mode 700 "the staging directory is private (0700)"
+expect_staged_file_mode 600 "the staged APK is private (0600)"
+expect_file_present "$(staged_apk)" "the staged APK is retained for Android to read after the request"
+expect_out_not "installed" "local install does not claim the APK was installed"
 expect_no_log gh.log "local install never calls gh"
 expect_downloads_empty "local install copies nothing to shared Downloads"
 
@@ -305,20 +343,86 @@ export MOCK_APKSIGNER_SOURCE_STAMP="$BAD_SIGNER"
 run_script "$SB/fixture.apk"
 expect_exit 0 "an APK with a source stamp still installs"
 
-# Staged files from runs earlier than a day get pruned; the current one stays.
+# Staging directories from runs earlier than a day get pruned; the current one stays.
 sandbox
-printf 'stale' > "$HOME/apps/orion/orion-4194304.apk"
-touch -d '2 days ago' "$HOME/apps/orion/orion-4194304.apk"
+mkdir "$HOME/apps/orion/orion.stale"
+printf 'stale' > "$HOME/apps/orion/orion.stale/orion.apk"
+touch -d '2 days ago' "$HOME/apps/orion/orion.stale" "$HOME/apps/orion/orion.stale/orion.apk"
 export ORION_APK_SHA256="$FIXTURE_SHA"
 export ORION_SIGNER_CERT_SHA256="$GOOD_SIGNER"
 run_script "$SB/fixture.apk"
-expect_exit 0 "local install with a stale staged file exits 0"
-if [ ! -e "$HOME/apps/orion/orion-4194304.apk" ]; then
-  report_pass "the stale staged file is pruned"
+expect_exit 0 "local install with a stale staging directory exits 0"
+if [ ! -e "$HOME/apps/orion/orion.stale" ]; then
+  report_pass "the stale staging directory is pruned"
 else
-  report_fail "the stale staged file is pruned"
+  report_fail "the stale staging directory is pruned"
 fi
 expect_staged_equals "$SB/fixture.apk" "the current staged APK survives the prune"
+
+# Each run stages in a fresh unpredictable directory, so nothing outside
+# this script can pre-plant or predict the path Android will open.
+sandbox
+export ORION_APK_SHA256="$FIXTURE_SHA"
+export ORION_SIGNER_CERT_SHA256="$GOOD_SIGNER"
+run_script "$SB/fixture.apk"
+first_path="$(last_opened_path)"
+run_script "$SB/fixture.apk"
+second_path="$(last_opened_path)"
+if [ -n "$first_path" ] && [ -n "$second_path" ] && [ "$first_path" != "$second_path" ]; then
+  report_pass "each run stages in a fresh unpredictable directory"
+else
+  report_fail "each run stages in a fresh unpredictable directory"
+fi
+
+# Staging privacy: termux-open canonicalizes the path it is given and
+# Android re-opens the file by path after the script exits, so a symlinked
+# staging path must be rejected before anything is copied or opened.
+sandbox
+rm -rf "$HOME/apps/orion"
+ln -s "$HOME/storage/downloads" "$HOME/apps/orion"
+export ORION_APK_SHA256="$FIXTURE_SHA"
+export ORION_SIGNER_CERT_SHA256="$GOOD_SIGNER"
+run_script "$SB/fixture.apk"
+expect_nonzero "a staging directory symlinked to shared storage fails"
+expect_out "resolves to" "a symlinked staging directory names the redirection"
+expect_no_log termux-open.log "a symlinked staging directory never opens the installer"
+expect_downloads_empty "a symlinked staging directory copies nothing through the link"
+
+sandbox
+rm -rf "$HOME/apps/orion"
+mkdir -p "$SB/emulated-shared"
+ln -s "$SB/emulated-shared" "$HOME/apps/orion"
+export ORION_APK_SHA256="$FIXTURE_SHA"
+export ORION_SIGNER_CERT_SHA256="$GOOD_SIGNER"
+run_script "$SB/fixture.apk"
+expect_nonzero "a staging directory redirected outside \$HOME fails"
+expect_out "resolves to" "a redirected staging directory names the redirection"
+expect_no_log termux-open.log "a redirected staging directory never opens the installer"
+if [ -z "$(ls -A "$SB/emulated-shared" 2>/dev/null)" ]; then
+  report_pass "a redirected staging directory copies nothing outside \$HOME"
+else
+  report_fail "a redirected staging directory copies nothing outside \$HOME"
+fi
+
+sandbox
+mv "$HOME/apps" "$HOME/real-apps"
+ln -s "$HOME/real-apps" "$HOME/apps"
+export ORION_APK_SHA256="$FIXTURE_SHA"
+export ORION_SIGNER_CERT_SHA256="$GOOD_SIGNER"
+run_script "$SB/fixture.apk"
+expect_nonzero "a symlinked parent of the staging directory fails"
+expect_out "resolves to" "a symlinked staging parent names the redirection"
+expect_no_log termux-open.log "a symlinked staging parent never opens the installer"
+
+sandbox
+mv "$SB/home" "$SB/real-home"
+ln -s "$SB/real-home" "$SB/home"
+export ORION_APK_SHA256="$FIXTURE_SHA"
+export ORION_SIGNER_CERT_SHA256="$GOOD_SIGNER"
+run_script "$SB/fixture.apk"
+expect_nonzero "a symlinked HOME fails"
+expect_out "resolves to" "a symlinked HOME names the redirection"
+expect_no_log termux-open.log "a symlinked HOME never opens the installer"
 
 # Local install: verification failures.
 
@@ -329,7 +433,7 @@ run_script "$SB/fixture.apk"
 expect_nonzero "wrong digest fails"
 expect_out "digest" "wrong digest names the digest"
 expect_no_log termux-open.log "wrong digest never requests the installer"
-expect_staged_absent "wrong digest removes its staged file"
+expect_staging_cleaned "wrong digest removes its staging directory"
 expect_downloads_empty "wrong digest copies nothing to shared Downloads"
 
 sandbox
@@ -445,7 +549,7 @@ sandbox
 run_ci_happy_path
 expect_exit 0 "CI install of an attested APK exits 0"
 expect_out "Installer requested" "CI install reports the installer was requested"
-expect_log_pattern termux-open.log "apps/orion/orion-[0-9]+\\.apk$" "CI install requests the staged APK"
+expect_log_pattern termux-open.log "apps/orion/orion\\.[0-9A-Za-z]+/orion\\.apk$" "CI install requests the staged APK"
 expect_staged_contains "gh-artifact-apk" "the staged APK is the downloaded artifact"
 expect_log gh.log "--repo github.com/dnouri/Orion" "CI queries only github.com/dnouri/Orion"
 expect_log gh.log "--workflow build.yml" "CI queries the build workflow"
@@ -456,7 +560,7 @@ expect_log gh.log "--name stellar-orion-native-apk" "CI downloads only the signe
 expect_log gh.log "--source-digest $GOOD_COMMIT" "attestation verification binds the commit"
 expect_log gh.log "--hostname github.com" "attestation verification pins the host"
 expect_log gh.log "--signer-workflow github.com/dnouri/Orion/.github/workflows/build.yml" "attestation verification binds the signer workflow"
-expect_log_pattern gh.log "attestation verify .*orion-[0-9]+\\.apk" "attestation verifies the APK that gets installed"
+expect_log_pattern gh.log "attestation verify .*orion\\.[0-9A-Za-z]+/orion\\.apk" "attestation verifies the APK that gets installed"
 expect_downloads_empty "CI install copies nothing to shared Downloads"
 
 # CI install: rejected commits and failed provenance.
@@ -520,7 +624,7 @@ run_ci_happy_path
 expect_nonzero "failed attestation verification fails"
 expect_out "attestation" "failed attestation verification names the attestation"
 expect_no_log termux-open.log "failed attestation verification never requests the installer"
-expect_staged_absent "failed attestation verification removes its staged file"
+expect_staging_cleaned "failed attestation removes its staging directory"
 expect_downloads_empty "failed attestation verification copies nothing to shared Downloads"
 
 sandbox
