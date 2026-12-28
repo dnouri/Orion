@@ -389,6 +389,7 @@ fun StellarOrionApp(vm: GameViewModel) {
             val activeEmp = gameState.empires.firstOrNull { it.id == gameState.playerEmpireId }
             MultiplayerDialog(
                 mpState = mpState,
+                tableOpen = tableOpen,
                 tableScreen = tableScreen,
                 applications = mpApplications,
                 chatMessages = mpChat,

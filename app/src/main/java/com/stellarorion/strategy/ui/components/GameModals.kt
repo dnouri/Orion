@@ -88,6 +88,7 @@ private fun copySensitiveText(context: Context, label: String, text: String) {
 @Composable
 fun MultiplayerDialog(
     mpState: MultiplayerUiState,
+    tableOpen: Boolean,
     tableScreen: TableScreen?,
     applications: List<TableApplication>,
     chatMessages: List<TableChat>,
@@ -122,8 +123,8 @@ fun MultiplayerDialog(
     var race by remember { mutableStateOf(if (defaultRace == RaceId.CUSTOM) RaceId.TERRAN else defaultRace) }
     val races = remember { RaceId.entries.filter { it != RaceId.CUSTOM } }
 
-    LaunchedEffect(mpState.isConnected) {
-        if (mpState.isConnected) {
+    LaunchedEffect(tableOpen) {
+        if (tableOpen) {
             creatorCredentialInput = ""
             invitationInput = ""
             onScanStop()
@@ -161,7 +162,7 @@ fun MultiplayerDialog(
                                 color = if (mpState.isConnected) OrionColors.EmeraldSuccess else OrionColors.AmberGold,
                                 fontWeight = FontWeight.Bold
                             )
-                            if (!mpState.isConnected) {
+                            if (!tableOpen) {
                                 OutlinedTextField(value = nameInput, onValueChange = { nameInput = it }, label = { Text(str.commanderName) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                                 OutlinedTextField(value = labelInput, onValueChange = { labelInput = it }, label = { Text(str.tableLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                                 TextButton(onClick = { race = races[(races.indexOf(race) + 1) % races.size] }) {
@@ -247,7 +248,7 @@ fun MultiplayerDialog(
                                     onClick = onDisconnect,
                                     modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                                     border = BorderStroke(1.dp, OrionColors.CrimsonDanger)
-                                ) { Text(str.disconnectSession, color = OrionColors.CrimsonDanger) }
+                                ) { Text(if (mpState.isConnected) str.disconnectSession else str.cancel, color = OrionColors.CrimsonDanger) }
                             }
                         }
                     }

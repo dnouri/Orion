@@ -117,11 +117,8 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 onlineRevision = -1L
                 _pendingOrder.value = false
                 _tableScreen.value = null
-                if (active == null) {
-                    if (_board.value.source != BoardSource.LOCAL) publishLocal(GameState())
-                    return@collectLatest
-                }
-                publishLocal(GameState())
+                _board.value.resetForTableChange(attached = active != null)?.let(::publishLocal)
+                if (active == null) return@collectLatest
                 active.table.screen.collect { screen ->
                     if (mpManager.activeTable.value?.generation != active.generation) return@collect
                     _tableScreen.value = screen
@@ -1702,7 +1699,10 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     }
 }
 
-private fun localBoard(state: GameState, revision: Long = 0L): UiGameBoard = UiGameBoard(
+internal fun UiGameBoard.resetForTableChange(attached: Boolean): GameState? =
+    if (attached || source != BoardSource.LOCAL) GameState() else null
+
+internal fun localBoard(state: GameState, revision: Long = 0L): UiGameBoard = UiGameBoard(
     revision = revision,
     source = BoardSource.LOCAL,
     canMove = true,
