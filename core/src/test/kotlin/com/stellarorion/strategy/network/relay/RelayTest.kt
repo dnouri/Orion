@@ -223,7 +223,7 @@ class RelayTest {
         )) {
             rawGuest(room) { socket, stream ->
                 val offender = owner.up()
-                stream.write(packet)
+                writeForDisconnect(stream, packet)
                 expectClosed(socket)
                 assertEquals(RelayEvent.PeerDown(offender), owner.next())
             }
@@ -241,7 +241,7 @@ class RelayTest {
             assertEquals(2, stream.read { _, _ -> 1 }.kind)
             val guest = guest(room)
             assertEquals(4, stream.read { _, _ -> 1 }.kind)
-            stream.write(Packet(6, byteArrayOf(1, 2), 0))
+            writeForDisconnect(stream, Packet(6, byteArrayOf(1, 2), 0))
             expectClosed(socket)
             assertEquals(RelayEvent.Closed, guest.next())
         }
@@ -535,6 +535,13 @@ class RelayTest {
         Packet(1, byteArrayOf(version.toByte(), role.toByte()) + room.id + room.key)
 
     private fun header(length: Int) = ByteBuffer.allocate(13).put(6).putInt(length).putLong(0).array()
+
+    private fun writeForDisconnect(stream: PacketStream, packet: Packet) {
+        try {
+            stream.write(packet)
+        } catch (_: IOException) {
+        }
+    }
 
     private fun expectClosed(socket: Socket) {
         socket.soTimeout = 2_000
