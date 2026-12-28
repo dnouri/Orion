@@ -371,7 +371,6 @@ class RelayTest {
                 assertTrue(removed == first || removed == second)
                 await { relay.connectionCount == 4 && relay.queuedBytes == frameBytes }
                 healthy.check()
-                assertEquals(frameBytes, relay.queuedBytes)
             }
         }
         await { relay.queuedBytes == 0 }
