@@ -53,6 +53,7 @@ fun TitleSetupScreen(
     onSaveCustomRace: (CustomRaceConfig) -> Unit,
     onDeleteCustomRace: (String) -> Unit,
     onLaunchCampaign: (RaceId, GameSettings) -> Unit,
+    launchEnabled: Boolean = true,
     onOpenSaveLoad: () -> Unit,
     onOpenMultiplayer: () -> Unit,
     onOpenSettings: () -> Unit = {}
@@ -252,7 +253,8 @@ fun TitleSetupScreen(
                             onEnableCrisisChange = { enableCrisis = it },
                             researchMode = researchMode,
                             onResearchModeChange = { researchMode = it },
-                            onLaunch = launchSettings
+                            onLaunch = launchSettings,
+                            launchEnabled = launchEnabled
                         )
                     }
                 }
@@ -302,7 +304,8 @@ fun TitleSetupScreen(
                     onEnableCrisisChange = { enableCrisis = it },
                     researchMode = researchMode,
                     onResearchModeChange = { researchMode = it },
-                    onLaunch = launchSettings
+                    onLaunch = launchSettings,
+                    launchEnabled = launchEnabled
                 )
             }
         }
@@ -667,7 +670,8 @@ private fun CampaignConfigPanel(
     onEnableCrisisChange: (Boolean) -> Unit,
     researchMode: ResearchMode,
     onResearchModeChange: (ResearchMode) -> Unit,
-    onLaunch: () -> Unit
+    onLaunch: () -> Unit,
+    launchEnabled: Boolean
 ) {
     val accent = LocalHudAccent.current
     val str = LocalAppStrings.current
@@ -780,6 +784,7 @@ private fun CampaignConfigPanel(
 
             Button(
                 onClick = onLaunch,
+                enabled = launchEnabled,
                 modifier = Modifier.fillMaxWidth().height(54.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF021017)),
                 shape = RoundedCornerShape(10.dp)

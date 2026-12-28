@@ -1,5 +1,11 @@
 package com.stellarorion.strategy.ui.components
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Build
+import android.os.PersistableBundle
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -37,10 +43,10 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -52,8 +58,8 @@ import com.stellarorion.strategy.data.local.AchievementEntity
 import com.stellarorion.strategy.data.local.EventLogEntity
 import com.stellarorion.strategy.data.local.SaveSlotEntity
 import com.stellarorion.strategy.domain.model.*
-import com.stellarorion.strategy.network.DiscoveredHost
-import com.stellarorion.strategy.network.MultiplayerUiState
+import com.stellarorion.strategy.domain.view.*
+import com.stellarorion.strategy.network.*
 import com.stellarorion.strategy.ui.LocalAppStrings
 import com.stellarorion.strategy.ui.theme.LocalHudAccent
 import com.stellarorion.strategy.ui.theme.MonoNumericStyle
@@ -68,15 +74,32 @@ import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sin
 
+private fun copySensitiveText(context: Context, label: String, text: String) {
+    val clip = ClipData.newPlainText(label, text)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        clip.description.extras = PersistableBundle().apply {
+            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+        }
+    }
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    clipboard.setPrimaryClip(clip)
+}
+
 @Composable
 fun MultiplayerDialog(
     mpState: MultiplayerUiState,
+    tableScreen: TableScreen?,
+    applications: List<TableApplication>,
+    chatMessages: List<TableChat>,
+    invitations: Map<GuestSeat, String>,
     defaultPlayerName: String,
     defaultRace: RaceId,
-    onHostMatch: (String, RaceId, Int) -> Unit,
-    onJoinMatch: (String, Int, String, RaceId) -> Unit,
-    onJoinRelay: (String, Int, String, String, RaceId) -> Unit,
-    onJoinDiscovered: (DiscoveredHost, String, RaceId) -> Unit,
+    defaultDirectAddress: String,
+    onHostDirect: (String, String, RaceId, String, String, Int) -> Unit,
+    onHostRelay: (String, String, RaceId, String, Int, String, String) -> Unit,
+    onJoin: (String, String, RaceId) -> Unit,
+    onGenerateInvitation: (GuestSeat) -> Unit,
+    onDecide: (TableApplication, Decision) -> Unit,
     onScanStart: () -> Unit,
     onScanStop: () -> Unit,
     onSendChat: (String) -> Unit,
@@ -85,15 +108,33 @@ fun MultiplayerDialog(
 ) {
     val accent = LocalHudAccent.current
     val str = LocalAppStrings.current
+    val context = LocalContext.current
     var nameInput by remember { mutableStateOf(defaultPlayerName.ifBlank { "Commander" }) }
-    var ipInput by remember { mutableStateOf("192.168.1.100") }
+    var labelInput by remember { mutableStateOf("Orion Table") }
+    var bindInput by remember { mutableStateOf(defaultDirectAddress) }
+    var advertisedInput by remember { mutableStateOf(defaultDirectAddress) }
+    var relayInput by remember { mutableStateOf("") }
     var portInput by remember { mutableStateOf("49490") }
-    var roomInput by remember { mutableStateOf("") }
+    var pinInput by remember { mutableStateOf("") }
+    var creatorCredentialInput by remember { mutableStateOf("") }
+    var invitationInput by remember { mutableStateOf("") }
     var chatInput by remember { mutableStateOf("") }
+    var race by remember { mutableStateOf(if (defaultRace == RaceId.CUSTOM) RaceId.TERRAN else defaultRace) }
+    val races = remember { RaceId.entries.filter { it != RaceId.CUSTOM } }
+
+    LaunchedEffect(mpState.isConnected) {
+        if (mpState.isConnected) {
+            creatorCredentialInput = ""
+            invitationInput = ""
+            onScanStop()
+        } else {
+            onScanStart()
+        }
+    }
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
-            modifier = Modifier.fillMaxWidth(0.94f).fillMaxHeight(0.86f),
+            modifier = Modifier.fillMaxWidth(0.94f).fillMaxHeight(0.9f),
             color = OrionColors.PanelSlate,
             border = BorderStroke(1.5.dp, accent),
             shape = RoundedCornerShape(14.dp)
@@ -106,143 +147,161 @@ fun MultiplayerDialog(
                             Text(str.mpTitle, style = MaterialTheme.typography.titleMedium, color = accent)
                         }
                         IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
-                            Icon(Icons.Default.Close, contentDescription = "Close")
+                            Icon(Icons.Default.Close, contentDescription = str.close)
                         }
                     }
-                    Text(
-                        str.mpSubtitle,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = OrionColors.TextSecondary
-                    )
+                    Text(str.mpSubtitle, style = MaterialTheme.typography.labelMedium, color = OrionColors.TextSecondary)
                 }
 
                 item {
                     Surface(color = OrionColors.SurfaceElevated, shape = RoundedCornerShape(10.dp), border = BorderStroke(1.dp, OrionColors.BorderSubtle)) {
                         Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("${str.status}: ${mpState.statusNote}", color = if (mpState.isConnected) OrionColors.EmeraldSuccess else OrionColors.AmberGold, fontWeight = FontWeight.Bold)
+                            Text(
+                                "${str.status}: ${mpState.statusNote}",
+                                color = if (mpState.isConnected) OrionColors.EmeraldSuccess else OrionColors.AmberGold,
+                                fontWeight = FontWeight.Bold
+                            )
                             if (!mpState.isConnected) {
                                 OutlinedTextField(value = nameInput, onValueChange = { nameInput = it }, label = { Text(str.commanderName) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                                OutlinedTextField(value = labelInput, onValueChange = { labelInput = it }, label = { Text(str.tableLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                                TextButton(onClick = { race = races[(races.indexOf(race) + 1) % races.size] }) {
+                                    Text("Race preference: ${race.name}", color = accent)
+                                }
 
-                                // ---- Direct 2-device mode: nearby hosts via NSD/mDNS ----
-                                LaunchedEffect(Unit) { onScanStart() }
-                                Surface(color = OrionColors.SpaceBlack, shape = RoundedCornerShape(8.dp), border = BorderStroke(1.dp, OrionColors.BorderSubtle)) {
-                                    Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                            Text(
-                                                if (mpState.isScanning) "⟳ ${str.scanningNearby}" else str.nearbyDevices,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = if (mpState.isScanning) OrionColors.EmeraldSuccess else accent
-                                            )
-                                            TextButton(onClick = { if (mpState.isScanning) onScanStop() else onScanStart() }) {
-                                                Text(if (mpState.isScanning) str.scanStop else str.scanAgain, color = accent)
-                                            }
-                                        }
-                                        if (mpState.discoveredHosts.isEmpty()) {
-                                            Text(
-                                                str.scanHint,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = OrionColors.TextSecondary
-                                            )
-                                        } else {
-                                            mpState.discoveredHosts.forEach { host ->
-                                                Surface(
-                                                    modifier = Modifier.fillMaxWidth().clickable { onJoinDiscovered(host, nameInput, defaultRace) },
-                                                    color = OrionColors.SurfaceElevated,
-                                                    shape = RoundedCornerShape(8.dp)
-                                                ) {
-                                                    Row(modifier = Modifier.fillMaxWidth().padding(10.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                                        Column {
-                                                            Text(host.serviceName, fontWeight = FontWeight.SemiBold, color = OrionColors.EmeraldSuccess)
-                                                            Text("${host.hostIp}:${host.port}", style = MonoNumericStyle.copy(fontSize = 11.sp), color = OrionColors.TextSecondary)
-                                                        }
-                                                        Text(str.tapToJoin, style = MaterialTheme.typography.labelSmall, color = OrionColors.AmberGold)
-                                                    }
-                                                }
-                                            }
+                                Text(str.nearbyDevices, style = MaterialTheme.typography.labelMedium, color = accent)
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text(if (mpState.isScanning) str.scanningNearby else str.scanHint, style = MaterialTheme.typography.labelSmall, color = OrionColors.TextSecondary, modifier = Modifier.weight(1f))
+                                    TextButton(onClick = { if (mpState.isScanning) onScanStop() else onScanStart() }) {
+                                        Text(if (mpState.isScanning) str.scanStop else str.scanAgain, color = accent)
+                                    }
+                                }
+                                mpState.discoveredHosts.forEach { host ->
+                                    Surface(color = OrionColors.SpaceBlack, shape = RoundedCornerShape(8.dp)) {
+                                        Row(modifier = Modifier.fillMaxWidth().padding(10.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                                            Text(host.serviceName, fontWeight = FontWeight.SemiBold, color = OrionColors.TextPrimary)
+                                            Text("${host.hostIp}:${host.port}", style = MonoNumericStyle.copy(fontSize = 11.sp), color = OrionColors.TextSecondary)
                                         }
                                     }
                                 }
 
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedTextField(value = ipInput, onValueChange = { ipInput = it }, label = { Text(str.hostRelayIp) }, singleLine = true, modifier = Modifier.weight(1.5f))
-                                    OutlinedTextField(value = portInput, onValueChange = { portInput = it }, label = { Text(str.portLabel) }, singleLine = true, modifier = Modifier.weight(0.8f))
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
-                                        onClick = { onHostMatch(nameInput, defaultRace, portInput.toIntOrNull() ?: 49490) },
-                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                                        colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF021017))
-                                    ) {
-                                        Text(str.hostRoom, fontWeight = FontWeight.Bold)
-                                    }
-                                    OutlinedButton(
-                                        onClick = { onJoinMatch(ipInput, portInput.toIntOrNull() ?: 49490, nameInput, defaultRace) },
-                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                                        border = BorderStroke(1.dp, OrionColors.EmeraldSuccess)
-                                    ) {
-                                        Text(str.joinIp, color = OrionColors.EmeraldSuccess, fontWeight = FontWeight.Bold)
-                                    }
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        onJoinRelay(ipInput, portInput.toIntOrNull() ?: 49490, roomInput, nameInput, defaultRace)
-                                    },
-                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                    border = BorderStroke(1.dp, OrionColors.AmberGold)
-                                ) {
-                                    Text(str.joinRelayRoom, color = OrionColors.AmberGold, fontWeight = FontWeight.Bold)
-                                }
+                                Text("DIRECT HOST", style = MaterialTheme.typography.labelMedium, color = OrionColors.EmeraldSuccess)
+                                OutlinedTextField(value = bindInput, onValueChange = { bindInput = it }, label = { Text(str.bindAddress) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                                OutlinedTextField(value = advertisedInput, onValueChange = { advertisedInput = it }, label = { Text(str.advertisedAddress) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                                OutlinedTextField(value = portInput, onValueChange = { portInput = it }, label = { Text(str.portLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                                Button(
+                                    onClick = { onHostDirect(labelInput, nameInput, race, bindInput, advertisedInput, portInput.toIntOrNull() ?: 49490) },
+                                    enabled = bindInput.isNotBlank() && advertisedInput.isNotBlank(),
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                ) { Text(str.hostRoom, fontWeight = FontWeight.Bold) }
+
+                                Text("TRUSTED RELAY HOST", style = MaterialTheme.typography.labelMedium, color = OrionColors.AmberGold)
+                                Text(str.relayHint, style = MaterialTheme.typography.labelSmall, color = OrionColors.AmberGold)
+                                OutlinedTextField(value = relayInput, onValueChange = { relayInput = it }, label = { Text(str.hostRelayIp) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                                OutlinedTextField(value = pinInput, onValueChange = { pinInput = it }, label = { Text("Relay certificate SHA-256 pin") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                                 OutlinedTextField(
-                                    value = roomInput,
-                                    onValueChange = { roomInput = it.uppercase().take(12) },
-                                    label = { Text(str.roomCodeLabel) },
+                                    value = creatorCredentialInput,
+                                    onValueChange = { creatorCredentialInput = it },
+                                    label = { Text("Host creator credential (64 hex characters)") },
+                                    visualTransformation = PasswordVisualTransformation(),
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth()
                                 )
                                 Text(
-                                    str.relayHint,
+                                    "Host-only room creation capability from creator.key. Guests never need it. Keep it private. The relay can read routed game traffic.",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = OrionColors.TextSecondary
                                 )
+                                OutlinedButton(
+                                    onClick = {
+                                        onHostRelay(labelInput, nameInput, race, relayInput, portInput.toIntOrNull() ?: 49490, pinInput, creatorCredentialInput)
+                                        creatorCredentialInput = ""
+                                    },
+                                    enabled = relayInput.isNotBlank() && pinInput.trim().length == 64 && creatorCredentialInput.trim().length == 64,
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                    border = BorderStroke(1.dp, OrionColors.AmberGold)
+                                ) { Text(str.hostRelay, color = OrionColors.AmberGold, fontWeight = FontWeight.Bold) }
+
+                                OutlinedTextField(
+                                    value = invitationInput,
+                                    onValueChange = { invitationInput = it },
+                                    label = { Text(str.privateInvitation) },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    maxLines = 4,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(str.relayHint, style = MaterialTheme.typography.labelSmall, color = OrionColors.TextSecondary)
+                                Button(
+                                    onClick = {
+                                        onJoin(invitationInput, nameInput, race)
+                                        invitationInput = ""
+                                    },
+                                    enabled = invitationInput.isNotBlank(),
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                ) { Text(str.joinWithInvitation, fontWeight = FontWeight.Bold) }
                             } else {
-                                Text("Share Host Endpoint: ${mpState.hostIp}:${mpState.port}", style = MonoNumericStyle, color = accent)
-                                if (mpState.isRelay) {
-                                    Text("Relay Room: ${mpState.roomCode}", style = MonoNumericStyle, color = OrionColors.AmberGold)
+                                if (mpState.hostIp.isNotBlank()) {
+                                    Text("Hosted endpoint: ${mpState.hostIp}:${mpState.port}", style = MonoNumericStyle, color = accent)
                                 }
-                                if (mpState.turnLockPlayerId.isNotBlank()) {
-                                    val holder = mpState.lobbyPlayers.firstOrNull { it.playerId == mpState.turnLockPlayerId }?.name ?: mpState.turnLockPlayerId
-                                    val mine = mpState.turnLockPlayerId == mpState.localPeerId
-                                    Text(
-                                        "${str.turnToken}: $holder${if (mine) " (${str.yourMove})" else ""}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = if (mine) OrionColors.EmeraldSuccess else OrionColors.AmberGold,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
+                                Text(str.relayHint, style = MaterialTheme.typography.labelSmall, color = OrionColors.AmberGold)
                                 OutlinedButton(
                                     onClick = onDisconnect,
                                     modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                                     border = BorderStroke(1.dp, OrionColors.CrimsonDanger)
-                                ) {
-                                    Text(str.disconnectSession, color = OrionColors.CrimsonDanger)
+                                ) { Text(str.disconnectSession, color = OrionColors.CrimsonDanger) }
+                            }
+                        }
+                    }
+                }
+
+                if (mpState.isHost && mpState.isConnected) {
+                    item {
+                        Text("PRIVATE SEAT INVITATIONS", style = MaterialTheme.typography.labelMedium, color = accent)
+                        GuestSeat.entries.forEach { seat ->
+                            val invitation = invitations[seat]
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Seat ${seat.name}", modifier = Modifier.weight(1f), color = OrionColors.TextPrimary)
+                                OutlinedButton(onClick = { onGenerateInvitation(seat) }) { Text(str.generateInvitation) }
+                                if (invitation != null) {
+                                    IconButton(onClick = { copySensitiveText(context, "Orion private invitation", invitation) }, modifier = Modifier.size(48.dp)) {
+                                        Icon(Icons.Default.ContentCopy, contentDescription = "${str.copyInvitation} ${seat.name}", tint = accent)
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                if (mpState.lobbyPlayers.isNotEmpty()) {
-                    item {
-                        Text(str.connectedCommanders + " (${mpState.lobbyPlayers.size})", style = MaterialTheme.typography.labelMedium, color = accent)
-                    }
-                    items(mpState.lobbyPlayers, key = { it.playerId }) { p ->
+                if (applications.isNotEmpty()) {
+                    item { Text(str.pendingApplications, style = MaterialTheme.typography.labelMedium, color = OrionColors.AmberGold) }
+                    items(applications, key = { it.proposedSeat }) { application ->
                         Surface(color = OrionColors.SurfaceElevated, shape = RoundedCornerShape(8.dp)) {
-                            Row(modifier = Modifier.fillMaxWidth().padding(10.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("${p.name} (${p.raceId.name})", fontWeight = FontWeight.SemiBold)
-                                Text(p.platform, style = MonoNumericStyle.copy(fontSize = 11.sp), color = OrionColors.EmeraldSuccess)
+                            Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("${application.profile.name} • ${application.profile.race.name} • Seat ${application.proposedSeat.name}", fontWeight = FontWeight.SemiBold)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = { onDecide(application, Decision.ADMIT) }, modifier = Modifier.weight(1f)) { Text(str.admit) }
+                                    OutlinedButton(onClick = { onDecide(application, Decision.DECLINE) }, modifier = Modifier.weight(1f)) { Text(str.decline) }
+                                }
                             }
                         }
                     }
+                }
+
+                when (val screen = tableScreen) {
+                    is TableScreen.Lobby -> {
+                        item { Text("${str.connectedCommanders} • ${screen.label}", style = MaterialTheme.typography.labelMedium, color = accent) }
+                        items(screen.players, key = { it.seat }) { player ->
+                            Surface(color = OrionColors.SurfaceElevated, shape = RoundedCornerShape(8.dp)) {
+                                Row(modifier = Modifier.fillMaxWidth().padding(10.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("${player.profile.name} (${player.profile.race.name})", fontWeight = FontWeight.SemiBold)
+                                    Text(player.seat.name, style = MonoNumericStyle.copy(fontSize = 11.sp), color = OrionColors.EmeraldSuccess)
+                                }
+                            }
+                        }
+                    }
+                    TableScreen.AwaitingApproval -> item { Text("Waiting for explicit host admission.", color = OrionColors.AmberGold) }
+                    TableScreen.Connecting -> item { Text("Connecting to the table...", color = OrionColors.TextSecondary) }
+                    is TableScreen.Playing -> item { Text("Campaign in progress for seat ${screen.view.seat.name}.", color = OrionColors.EmeraldSuccess) }
+                    TableScreen.Closed, null -> Unit
                 }
 
                 if (mpState.isConnected) {
@@ -250,20 +309,14 @@ fun MultiplayerDialog(
                         Text(str.subspaceChat, style = MaterialTheme.typography.labelMedium, color = OrionColors.AmberGold)
                         Surface(modifier = Modifier.fillMaxWidth().height(120.dp), color = OrionColors.SpaceBlack, shape = RoundedCornerShape(8.dp)) {
                             LazyColumn(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                items(mpState.chatMessages) { line ->
-                                    Text(line, style = MonoNumericStyle.copy(fontSize = 11.sp), color = OrionColors.TextSecondary)
+                                items(chatMessages) { message ->
+                                    Text("${message.name}: ${message.text}", style = MonoNumericStyle.copy(fontSize = 11.sp), color = OrionColors.TextSecondary)
                                 }
                             }
                         }
                         Spacer(Modifier.height(6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            OutlinedTextField(
-                                value = chatInput,
-                                onValueChange = { chatInput = it },
-                                label = { Text(str.messageHint) },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
+                            OutlinedTextField(value = chatInput, onValueChange = { chatInput = it }, label = { Text(str.messageHint) }, singleLine = true, modifier = Modifier.weight(1f))
                             IconButton(
                                 onClick = {
                                     if (chatInput.isNotBlank()) {
@@ -272,9 +325,7 @@ fun MultiplayerDialog(
                                     }
                                 },
                                 modifier = Modifier.size(48.dp)
-                            ) {
-                                Icon(Icons.Default.Send, contentDescription = "Send", tint = accent)
-                            }
+                            ) { Icon(Icons.Default.Send, contentDescription = "Send", tint = accent) }
                         }
                     }
                 }
@@ -294,7 +345,9 @@ fun TacticalCombatDialog(
     onRotateUnit: (Boolean) -> Unit,
     onAttackTarget: (String) -> Unit,
     onEndTacticalTurn: () -> Unit,
-    onConcludeCombat: () -> Unit
+    onConcludeCombat: () -> Unit,
+    actionsEnabled: Boolean,
+    online: Boolean
 ) {
     val accent = LocalHudAccent.current
     val playerUnits = combat.units.filter { it.empireId == playerEmpireId }
@@ -354,8 +407,8 @@ fun TacticalCombatDialog(
                                         val tappedUnit = combat.units.firstOrNull { it.x == gx && it.y == gy }
                                         if (tappedUnit != null) {
                                             if (tappedUnit.empireId == playerEmpireId) onSelectUnit(tappedUnit.id)
-                                            else onAttackTarget(tappedUnit.id)
-                                        } else {
+                                            else if (actionsEnabled) onAttackTarget(tappedUnit.id)
+                                        } else if (actionsEnabled) {
                                             onMoveUnit(gx, gy)
                                         }
                                     }
@@ -501,7 +554,7 @@ fun TacticalCombatDialog(
                     LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         item { Text("HOSTILE FORCES (FIRE)", style = MaterialTheme.typography.labelMedium, color = OrionColors.CrimsonDanger) }
                         items(enemyUnits, key = { it.id }) { enemy ->
-                            val canFire = activeAttacker != null && !activeAttacker.hasActed && !activeAttacker.empStunned && !combat.isFinished
+                            val canFire = actionsEnabled && activeAttacker != null && !activeAttacker.hasActed && !activeAttacker.empStunned && !combat.isFinished
                             Surface(
                                 modifier = Modifier.fillMaxWidth().clickable(enabled = canFire) { onAttackTarget(enemy.id) },
                                 color = OrionColors.SurfaceElevated,
@@ -522,8 +575,12 @@ fun TacticalCombatDialog(
 
                 Surface(modifier = Modifier.fillMaxWidth().height(78.dp), color = OrionColors.SpaceBlack, border = BorderStroke(1.dp, OrionColors.BorderSubtle), shape = RoundedCornerShape(8.dp)) {
                     LazyColumn(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        items(combat.log.takeLast(8)) { entry ->
-                            Text(entry, style = MonoNumericStyle.copy(fontSize = 11.sp), color = OrionColors.TextSecondary)
+                        if (online && combat.log.isEmpty()) {
+                            item { Text("Combat events are unavailable in this online view.", style = MonoNumericStyle.copy(fontSize = 11.sp), color = OrionColors.TextSecondary) }
+                        } else {
+                            items(combat.log.takeLast(8)) { entry ->
+                                Text(entry, style = MonoNumericStyle.copy(fontSize = 11.sp), color = OrionColors.TextSecondary)
+                            }
                         }
                     }
                 }
@@ -532,7 +589,7 @@ fun TacticalCombatDialog(
                     if (!combat.isFinished) {
                         OutlinedButton(
                             onClick = { onRotateUnit(false) },
-                            enabled = activeAttacker != null && !activeAttacker.hasRotated && !activeAttacker.empStunned,
+                            enabled = actionsEnabled && activeAttacker != null && !activeAttacker.hasRotated && !activeAttacker.empStunned,
                             modifier = Modifier.heightIn(min = 48.dp),
                             border = BorderStroke(1.dp, Color(0xFF38BDF8))
                         ) {
@@ -540,7 +597,7 @@ fun TacticalCombatDialog(
                         }
                         OutlinedButton(
                             onClick = { onRotateUnit(true) },
-                            enabled = activeAttacker != null && !activeAttacker.hasRotated && !activeAttacker.empStunned,
+                            enabled = actionsEnabled && activeAttacker != null && !activeAttacker.hasRotated && !activeAttacker.empStunned,
                             modifier = Modifier.heightIn(min = 48.dp),
                             border = BorderStroke(1.dp, Color(0xFF38BDF8))
                         ) {
@@ -548,7 +605,7 @@ fun TacticalCombatDialog(
                         }
                         OutlinedButton(
                             onClick = onOverdriveUnit,
-                            enabled = activeAttacker != null && !activeAttacker.overdriveUsed,
+                            enabled = actionsEnabled && activeAttacker != null && !activeAttacker.overdriveUsed,
                             modifier = Modifier.heightIn(min = 48.dp),
                             border = BorderStroke(1.dp, accent)
                         ) {
@@ -557,17 +614,19 @@ fun TacticalCombatDialog(
                         }
                         Button(
                             onClick = onEndTacticalTurn,
+                            enabled = actionsEnabled,
                             modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = OrionColors.AmberGold, contentColor = Color(0xFF1A1000))
                         ) {
                             Text("End Turn", fontWeight = FontWeight.Bold)
                         }
-                        OutlinedButton(onClick = onConcludeCombat, modifier = Modifier.heightIn(min = 48.dp)) {
+                        OutlinedButton(onClick = onConcludeCombat, enabled = actionsEnabled, modifier = Modifier.heightIn(min = 48.dp)) {
                             Text("Retreat", fontSize = 11.sp)
                         }
                     } else {
                         Button(
                             onClick = onConcludeCombat,
+                            enabled = actionsEnabled,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF021017))
                         ) {
@@ -586,7 +645,9 @@ fun InvasionDialog(
     onSetTactic: (InvasionTactic) -> Unit,
     onBombard: () -> Unit,
     onStepInvasion: () -> Unit,
-    onConcludeInvasion: () -> Unit
+    onConcludeInvasion: () -> Unit,
+    actionsEnabled: Boolean,
+    online: Boolean
 ) {
     val accent = LocalHudAccent.current
     Dialog(onDismissRequest = {}) {
@@ -622,6 +683,7 @@ fun InvasionDialog(
                             val active = invasion.tactic == tac
                             OutlinedButton(
                                 onClick = { onSetTactic(tac) },
+                                enabled = actionsEnabled,
                                 modifier = Modifier.weight(1f).heightIn(min = 40.dp),
                                 border = BorderStroke(1.dp, if (active) accent else OrionColors.BorderSubtle),
                                 contentPadding = PaddingValues(horizontal = 4.dp)
@@ -633,6 +695,7 @@ fun InvasionDialog(
                     if (invasion.bombardmentAvailable) {
                         OutlinedButton(
                             onClick = onBombard,
+                            enabled = actionsEnabled,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
                             border = BorderStroke(1.dp, OrionColors.AmberGold)
                         ) {
@@ -643,8 +706,12 @@ fun InvasionDialog(
 
                 Surface(modifier = Modifier.fillMaxWidth().height(110.dp), color = OrionColors.SpaceBlack, border = BorderStroke(1.dp, OrionColors.BorderSubtle), shape = RoundedCornerShape(8.dp)) {
                     LazyColumn(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        items(invasion.log) { line ->
-                            Text(line, style = MonoNumericStyle.copy(fontSize = 11.sp), color = OrionColors.TextSecondary)
+                        if (online && invasion.log.isEmpty()) {
+                            item { Text("Invasion events are unavailable in this online view.", style = MonoNumericStyle.copy(fontSize = 11.sp), color = OrionColors.TextSecondary) }
+                        } else {
+                            items(invasion.log) { line ->
+                                Text(line, style = MonoNumericStyle.copy(fontSize = 11.sp), color = OrionColors.TextSecondary)
+                            }
                         }
                     }
                 }
@@ -653,18 +720,20 @@ fun InvasionDialog(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = onStepInvasion,
+                            enabled = actionsEnabled,
                             modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = OrionColors.CrimsonDanger, contentColor = Color.White)
                         ) {
                             Text("Launch Assault Wave", fontWeight = FontWeight.Bold)
                         }
-                        OutlinedButton(onClick = onConcludeInvasion, modifier = Modifier.heightIn(min = 48.dp)) {
+                        OutlinedButton(onClick = onConcludeInvasion, enabled = actionsEnabled, modifier = Modifier.heightIn(min = 48.dp)) {
                             Text("Abort")
                         }
                     }
                 } else {
                     Button(
                         onClick = onConcludeInvasion,
+                        enabled = actionsEnabled,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = if (invasion.success) OrionColors.EmeraldSuccess else OrionColors.AmberGold, contentColor = Color.Black)
                     ) {
@@ -680,7 +749,8 @@ fun InvasionDialog(
 fun EventDialog(
     event: RandomEvent,
     onChoose: (String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    actionsEnabled: Boolean
 ) {
     val accent = LocalHudAccent.current
     Dialog(onDismissRequest = { if (event.choices.isEmpty()) onDismiss() }) {
@@ -693,7 +763,7 @@ fun EventDialog(
                 if (event.choices.isNotEmpty()) {
                     event.choices.forEach { ch ->
                         Surface(
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable { onChoose(ch.id) },
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable(enabled = actionsEnabled) { onChoose(ch.id) },
                             color = OrionColors.SurfaceElevated,
                             border = BorderStroke(1.dp, accent.copy(alpha = 0.7f)),
                             shape = RoundedCornerShape(8.dp)
@@ -707,6 +777,7 @@ fun EventDialog(
                 } else {
                     Button(
                         onClick = onDismiss,
+                        enabled = actionsEnabled,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF021017))
                     ) {
@@ -783,15 +854,18 @@ fun TurnSummaryDialog(
 fun SaveLoadDialog(
     slots: List<SaveSlotEntity>,
     canSaveCurrentGame: Boolean,
+    canLoadCurrentGame: Boolean,
+    canExport: Boolean,
+    canImport: Boolean,
     onSaveSlot: (Int) -> Unit,
     onLoadSlot: (Int) -> Unit,
-    onExportJson: () -> String,
+    onExportJson: ((String) -> Unit) -> Unit,
     onImportJson: (String) -> Boolean,
     onDismiss: () -> Unit
 ) {
     val accent = LocalHudAccent.current
     val str = LocalAppStrings.current
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     val formatter = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
     var importText by remember { mutableStateOf("") }
     var showCrossPlatform by remember { mutableStateOf(false) }
@@ -834,6 +908,7 @@ fun SaveLoadDialog(
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedButton(
                                         onClick = { onLoadSlot(slotId); onDismiss() },
+                                        enabled = canLoadCurrentGame,
                                         modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                                         border = BorderStroke(1.dp, OrionColors.EmeraldSuccess)
                                     ) {
@@ -866,7 +941,7 @@ fun SaveLoadDialog(
                                 }
                                 OutlinedButton(
                                     onClick = { onLoadSlot(slotId); onDismiss() },
-                                    enabled = existing != null,
+                                    enabled = existing != null && canLoadCurrentGame,
                                     modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                                 ) {
                                     Text(str.load)
@@ -876,39 +951,43 @@ fun SaveLoadDialog(
                     }
                 }
 
-                item {
-                    OutlinedButton(onClick = { showCrossPlatform = !showCrossPlatform }, modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(str.crossSync)
+                if (canExport || canImport) {
+                    item {
+                        OutlinedButton(onClick = { showCrossPlatform = !showCrossPlatform }, modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(str.crossSync)
+                        }
                     }
                 }
 
-                if (showCrossPlatform) {
+                if (showCrossPlatform && (canExport || canImport)) {
                     item {
                         Surface(color = OrionColors.SurfaceElevated, shape = RoundedCornerShape(10.dp)) {
                             Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (canSaveCurrentGame) {
+                                if (canExport) {
                                     Button(
-                                        onClick = { clipboard.setText(AnnotatedString(onExportJson())) },
+                                        onClick = { onExportJson { payload -> copySensitiveText(context, "Orion campaign save", payload) } },
                                         modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
                                     ) {
                                         Text(str.copyJson)
                                     }
                                 }
-                                OutlinedTextField(
-                                    value = importText,
-                                    onValueChange = { importText = it },
-                                    label = { Text(str.pasteJsonLabel) },
-                                    maxLines = 4,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                                Button(
-                                    onClick = { if (onImportJson(importText)) onDismiss() },
-                                    enabled = importText.isNotBlank(),
-                                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
-                                ) {
-                                    Text(str.importJson)
+                                if (canImport) {
+                                    OutlinedTextField(
+                                        value = importText,
+                                        onValueChange = { importText = it },
+                                        label = { Text(str.pasteJsonLabel) },
+                                        maxLines = 4,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Button(
+                                        onClick = { if (onImportJson(importText)) onDismiss() },
+                                        enabled = importText.isNotBlank(),
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
+                                    ) {
+                                        Text(str.importJson)
+                                    }
                                 }
                             }
                         }
@@ -1096,7 +1175,11 @@ fun GameOverDialog(
                     color = if (isVictory) OrionColors.EmeraldSuccess else OrionColors.CrimsonDanger
                 )
                 Text(
-                    text = if (isVictory) "Your civilization achieved total victory by Turn $turn." else "All imperial colonies were lost by Turn $turn.",
+                    text = when {
+                        isVictory -> "Your civilization achieved total victory by Turn $turn."
+                        victoryType != null && victoryType != "Defeat" -> "$victoryType by Turn $turn."
+                        else -> "All imperial colonies were lost by Turn $turn."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = OrionColors.TextSecondary
                 )

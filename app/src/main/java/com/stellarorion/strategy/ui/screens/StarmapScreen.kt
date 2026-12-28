@@ -53,7 +53,11 @@ import com.stellarorion.strategy.R
 import com.stellarorion.strategy.data.GameData
 import com.stellarorion.strategy.domain.engine.GameEngine
 import com.stellarorion.strategy.domain.model.*
+import com.stellarorion.strategy.domain.order.*
+import com.stellarorion.strategy.domain.view.*
+import com.stellarorion.strategy.ui.BoardInteraction
 import com.stellarorion.strategy.ui.LocalAppStrings
+import com.stellarorion.strategy.ui.LocalBoardInteraction
 import com.stellarorion.strategy.ui.theme.LocalHudAccent
 import com.stellarorion.strategy.ui.theme.MonoNumericStyle
 import com.stellarorion.strategy.ui.theme.OrionColors
@@ -61,6 +65,44 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.sin
 import kotlin.random.Random
+
+private fun systemSurveyed(gameState: GameState, system: StarSystem, interaction: BoardInteraction?): Boolean =
+    if (interaction?.online == true) {
+        interaction.board.observation.surveyedSystems.contains(BeaconId(system.id))
+    } else {
+        !gameState.settings.enableFogOfWar || system.exploredBy.contains(gameState.playerEmpireId) ||
+            system.planets.any { it.owner == gameState.playerEmpireId }
+    }
+
+private fun systemLive(gameState: GameState, system: StarSystem, interaction: BoardInteraction?): Boolean =
+    if (interaction?.online == true) {
+        interaction.board.observation.liveSystems.contains(BeaconId(system.id))
+    } else {
+        systemSurveyed(gameState, system, interaction)
+    }
+
+private fun planetOwnership(
+    gameState: GameState,
+    planet: Planet,
+    interaction: BoardInteraction?
+): Knowledge<EmpireId?> = if (interaction?.online == true) {
+    interaction.board.observation.knownOwnership[PlanetId(planet.id)] ?: Knowledge.Unknown
+} else {
+    Knowledge.Known(planet.owner?.let(::EmpireId))
+}
+
+private fun planetBiome(planet: Planet, interaction: BoardInteraction?): Knowledge<PlanetType> =
+    if (interaction?.online == true) {
+        interaction.board.observation.currentBiomes[PlanetId(planet.id)] ?: Knowledge.Unknown
+    } else {
+        Knowledge.Known(planet.type)
+    }
+
+private fun knownPlanetOwner(gameState: GameState, planet: Planet, interaction: BoardInteraction?): String? =
+    when (val ownership = planetOwnership(gameState, planet, interaction)) {
+        Knowledge.Unknown -> null
+        is Knowledge.Known -> ownership.value?.value
+    }
 
 @Composable
 fun StarmapScreen(
@@ -76,10 +118,12 @@ fun StarmapScreen(
     onDispatchFleet: (String, String) -> Unit,
     onSetFleetFormation: (String, BattleFormation) -> Unit,
     onTriggerCombat: (String, String) -> Unit,
+    onEngagePlanet: (String) -> Unit,
     onTriggerInvasion: (String, String, String) -> Unit,
     onOpenColonyTab: () -> Unit
 ) {
     val accent = LocalHudAccent.current
+    val interaction = LocalBoardInteraction.current
     val config = LocalConfiguration.current
     val isWide = config.screenWidthDp >= 720
 
@@ -235,7 +279,9 @@ fun StarmapScreen(
                 // Map Overlay: Diplomacy/Cultural Borders or Sensors
                 if (mapOverlayMode == MapOverlayMode.DIPLOMACY) {
                     systems.forEach { sys ->
-                        val ownerId = sys.planets.firstOrNull { it.owner != null }?.owner ?: return@forEach
+                        val ownerId = sys.planets.firstNotNullOfOrNull { planet ->
+                            knownPlanetOwner(gameState, planet, interaction)
+                        } ?: return@forEach
                         val empColor = Color(gameState.empires.firstOrNull { it.id == ownerId }?.colorHex ?: 0xFF94A3B8)
                         drawCircle(
                             brush = Brush.radialGradient(
@@ -291,10 +337,11 @@ fun StarmapScreen(
                 // Star systems & Fog of War
                 systems.forEach { sys ->
                     val pos = project(sys.x, sys.y)
-                    val isExplored = !gameState.settings.enableFogOfWar ||
-                        sys.exploredBy.contains(gameState.playerEmpireId) ||
-                        sys.planets.any { it.owner == gameState.playerEmpireId }
-                    val ownerId = sys.planets.firstOrNull { it.owner != null }?.owner
+                    val isExplored = systemSurveyed(gameState, sys, interaction)
+                    val isLive = systemLive(gameState, sys, interaction)
+                    val ownerId = sys.planets.firstNotNullOfOrNull { planet ->
+                        knownPlanetOwner(gameState, planet, interaction)
+                    }
                     val empColor = if (ownerId != null && (isExplored || ownerId == gameState.playerEmpireId)) {
                         Color(gameState.empires.firstOrNull { it.id == ownerId }?.colorHex ?: 0xFF94A3B8)
                     } else {
@@ -322,7 +369,7 @@ fun StarmapScreen(
                         )
                     }
 
-                    if (sys.starbase != null) {
+                    if (sys.starbase != null && (interaction?.online != true || isLive)) {
                         drawCircle(
                             color = OrionColors.AmberGold.copy(alpha = 0.9f),
                             radius = 16f,
@@ -357,6 +404,18 @@ fun StarmapScreen(
                         center = pos
                     )
 
+                    val hasForeignContact = interaction?.online == true && interaction.board.observation.sightings.any { sighting ->
+                        sighting.at.value == sys.id && sighting.owner.value != gameState.playerEmpireId
+                    }
+                    if (hasForeignContact) {
+                        drawCircle(
+                            color = OrionColors.CrimsonDanger,
+                            radius = 14f,
+                            center = pos,
+                            style = Stroke(width = 2f)
+                        )
+                    }
+
                     if (sys.anomaly != null && isExplored && !sys.anomalyScannedBy.contains(gameState.playerEmpireId)) {
                         drawCircle(
                             color = OrionColors.EmeraldSuccess,
@@ -367,7 +426,7 @@ fun StarmapScreen(
 
                     // Guardian marker: crimson diamond above the star while it lives.
                     val liveGuardian = sys.guardian?.takeIf { !it.defeated }
-                    if (isExplored && liveGuardian != null) {
+                    if (isLive && liveGuardian != null) {
                         val g = pos + Offset(0f, -22f)
                         val diamond = Path().apply {
                             moveTo(g.x, g.y - 7f); lineTo(g.x + 6f, g.y)
@@ -474,7 +533,13 @@ fun StarmapScreen(
                 ) {
                     Icon(Icons.Default.Public, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    Text("Inspect ${selectedSystem.name} (${selectedSystem.planets.size} Planet(s))")
+                    Text(
+                        if (systemSurveyed(gameState, selectedSystem, interaction)) {
+                            "Inspect ${selectedSystem.name} (${selectedSystem.planets.size} Planet(s))"
+                        } else {
+                            "Inspect ${selectedSystem.name} (Unsurveyed)"
+                        }
+                    )
                 }
             }
         }
@@ -503,6 +568,7 @@ fun StarmapScreen(
                     onDispatchFleet = onDispatchFleet,
                     onSetFleetFormation = onSetFleetFormation,
                     onTriggerCombat = onTriggerCombat,
+                    onEngagePlanet = onEngagePlanet,
                     onTriggerInvasion = onTriggerInvasion,
                     onOpenColonyTab = onOpenColonyTab,
                     onClose = null
@@ -533,6 +599,7 @@ fun StarmapScreen(
                         onDispatchFleet = onDispatchFleet,
                         onSetFleetFormation = onSetFleetFormation,
                         onTriggerCombat = onTriggerCombat,
+                        onEngagePlanet = onEngagePlanet,
                         onTriggerInvasion = onTriggerInvasion,
                         onOpenColonyTab = onOpenColonyTab,
                         onClose = { showPortraitInspector = false }
@@ -555,12 +622,14 @@ private fun SystemInspectorContent(
     onDispatchFleet: (String, String) -> Unit,
     onSetFleetFormation: (String, BattleFormation) -> Unit,
     onTriggerCombat: (String, String) -> Unit,
+    onEngagePlanet: (String) -> Unit,
     onTriggerInvasion: (String, String, String) -> Unit,
     onOpenColonyTab: () -> Unit,
     onClose: (() -> Unit)?
 ) {
     val accent = LocalHudAccent.current
     val str = LocalAppStrings.current
+    val interaction = LocalBoardInteraction.current
     if (system == null) {
         Column(
             modifier = Modifier.fillMaxSize().padding(14.dp),
@@ -570,13 +639,25 @@ private fun SystemInspectorContent(
             Text("Tap any star system on the map or pick a sector below:", style = MaterialTheme.typography.bodyMedium, color = OrionColors.TextSecondary)
             LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 items(gameState.systems, key = { it.id }) { s ->
-                    val ownerId = s.planets.firstOrNull { it.owner != null }?.owner
-                    // Rival colonies are only known once the system has been surveyed.
-                    val surveyed = !gameState.settings.enableFogOfWar || s.exploredBy.contains(gameState.playerEmpireId) || ownerId == gameState.playerEmpireId
-                    val ownerName = when {
-                        ownerId == null -> "Uncharted"
-                        !surveyed -> "Unsurveyed"
-                        else -> gameState.empires.firstOrNull { it.id == ownerId }?.name ?: "Uncharted"
+                    val surveyed = systemSurveyed(gameState, s, interaction)
+                    val ownerName = if (interaction?.online != true) {
+                        val ownerId = s.planets.firstOrNull { it.owner != null }?.owner
+                        when {
+                            ownerId == null -> "Uncharted"
+                            !surveyed -> "Unsurveyed"
+                            else -> gameState.empires.firstOrNull { it.id == ownerId }?.name ?: "Uncharted"
+                        }
+                    } else if (!surveyed) {
+                        "Unsurveyed"
+                    } else {
+                        val claims = s.planets.map { planetOwnership(gameState, it, interaction) }
+                        val ownerId = claims.filterIsInstance<Knowledge.Known<EmpireId?>>()
+                            .firstNotNullOfOrNull { it.value?.value }
+                        when {
+                            ownerId != null -> gameState.empires.firstOrNull { it.id == ownerId }?.name ?: "Unknown empire"
+                            claims.any { it is Knowledge.Known<*> && it.value == null } -> "Unclaimed"
+                            else -> "Ownership unknown"
+                        }
                     }
                     Surface(
                         modifier = Modifier.fillMaxWidth().clickable { onSelectSystem(s.id) },
@@ -602,12 +683,29 @@ private fun SystemInspectorContent(
     val scroll = rememberScrollState()
     val playerFleets = gameState.fleets.filter { it.empireId == gameState.playerEmpireId }
     val playerEmpire = gameState.empires.firstOrNull { it.id == gameState.playerEmpireId }
-    val isPlayerOwned = system.planets.any { it.owner == gameState.playerEmpireId }
-    val isExplored = !gameState.settings.enableFogOfWar || system.exploredBy.contains(gameState.playerEmpireId) || isPlayerOwned
+    val online = interaction?.online == true
+    val actionsEnabled = interaction?.canOrder != false
+    val isPlayerOwned = system.planets.any { planet ->
+        knownPlanetOwner(gameState, planet, interaction) == gameState.playerEmpireId
+    }
+    val isExplored = systemSurveyed(gameState, system, interaction)
+    val isLive = systemLive(gameState, system, interaction)
     val orbiting = playerFleets.filter { it.originSystemId == system.id && it.targetSystemId == null }
     val fleetInOrbit = orbiting.isNotEmpty()
-    val escortsInOrbit = orbiting.any { GameEngine.warshipStrength(it) > 0 }
-    val transportsInOrbit = orbiting.sumOf { GameEngine.transportCount(it, playerEmpire?.customDesigns ?: emptyList()) }
+    val escortsInOrbit = if (online) {
+        orbiting.any { fleet ->
+            interaction?.board?.observation?.fleetCapabilities?.get(FleetId(fleet.id))?.canFightInOrbit == true
+        }
+    } else {
+        orbiting.any { GameEngine.warshipStrength(it) > 0 }
+    }
+    val transportsInOrbit = if (online) {
+        orbiting.sumOf { fleet ->
+            interaction?.board?.observation?.fleetCapabilities?.get(FleetId(fleet.id))?.troopTransports ?: 0
+        }
+    } else {
+        orbiting.sumOf { GameEngine.transportCount(it, playerEmpire?.customDesigns ?: emptyList()) }
+    }
 
     Column(
         modifier = Modifier.fillMaxWidth().verticalScroll(scroll).padding(14.dp),
@@ -626,7 +724,7 @@ private fun SystemInspectorContent(
                     if (system.nebula) add("NEBULA")
                     if (system.wormholeTargetId != null) add("WORMHOLE")
                     if (system.hasAsteroidBelt && isExplored) add("ASTEROID BELT")
-                    system.guardian?.takeIf { !it.defeated }?.let { add("⚠ GUARDIAN: ${it.name} (PWR ${it.power})") }
+                    if (isLive) system.guardian?.takeIf { !it.defeated }?.let { add("⚠ GUARDIAN: ${it.name} (PWR ${it.power})") }
                 }.joinToString(" • ")
                 Text(tags, style = MaterialTheme.typography.labelMedium, fontSize = 10.sp, color = if (system.guardian?.defeated == false) OrionColors.CrimsonDanger else OrionColors.AmberGold)
             }
@@ -639,7 +737,7 @@ private fun SystemInspectorContent(
 
         // Starbase Artwork Banner if built
         val activeStarbase = system.starbase
-        if (activeStarbase != null && isExplored) {
+        if (activeStarbase != null && isLive) {
             Surface(shape = RoundedCornerShape(10.dp), border = BorderStroke(1.dp, OrionColors.AmberGold.copy(alpha = 0.6f))) {
                 Box(modifier = Modifier.fillMaxWidth().height(84.dp)) {
                     Image(
@@ -679,7 +777,7 @@ private fun SystemInspectorContent(
         if (sysAnomaly != null && isExplored && !system.anomalyScannedBy.contains(gameState.playerEmpireId)) {
             Button(
                 onClick = { onScanAnomaly(system.id) },
-                enabled = fleetInOrbit || isPlayerOwned,
+                enabled = actionsEnabled && (fleetInOrbit || isPlayerOwned),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = OrionColors.IndigoAccent, contentColor = Color.White)
             ) {
@@ -694,10 +792,10 @@ private fun SystemInspectorContent(
         }
 
         // Asteroid Mining Rig
-        if (isExplored && system.hasAsteroidBelt && system.miningStationOwner == null) {
+        if (isLive && system.hasAsteroidBelt && system.miningStationOwner == null) {
             OutlinedButton(
                 onClick = { onBuildMiningStation(system.id) },
-                enabled = (fleetInOrbit || isPlayerOwned) && (playerEmpire?.bc ?: 0) >= 100,
+                enabled = actionsEnabled && (fleetInOrbit || isPlayerOwned) && (playerEmpire?.bc ?: 0) >= 100,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                 border = BorderStroke(1.dp, OrionColors.AmberGold)
             ) {
@@ -707,7 +805,10 @@ private fun SystemInspectorContent(
 
         // Planets
         if (isExplored) system.planets.forEach { planet ->
-            val ownerEmp = gameState.empires.firstOrNull { it.id == planet.owner }
+            val ownership = planetOwnership(gameState, planet, interaction)
+            val knownOwner = (ownership as? Knowledge.Known)?.value?.value
+            val ownerEmp = gameState.empires.firstOrNull { it.id == knownOwner }
+            val biome = planetBiome(planet, interaction)
             Surface(
                 color = OrionColors.SurfaceElevated,
                 border = BorderStroke(1.dp, OrionColors.BorderSubtle),
@@ -717,31 +818,56 @@ private fun SystemInspectorContent(
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(planet.name, fontWeight = FontWeight.Bold, color = OrionColors.TextPrimary)
+                            val biomeLabel = when (val current = biome) {
+                                Knowledge.Unknown -> "Biome unavailable"
+                                is Knowledge.Known -> current.value.name
+                            }
+                            val populationLabel = if (!online || knownOwner == gameState.playerEmpireId) {
+                                "Pop ${planet.pops.size}/${planet.maxPopulation}"
+                            } else {
+                                "Population unavailable"
+                            }
                             Text(
-                                "${planet.type.name} • ${planet.mineralRichness.name} • Pop ${planet.pops.size}/${planet.maxPopulation}${planet.rarityYield?.let { " • $it" } ?: ""}",
+                                "$biomeLabel • ${planet.mineralRichness.name} • $populationLabel${planet.rarityYield?.let { " • $it" } ?: ""}",
                                 style = MonoNumericStyle.copy(fontSize = 11.sp),
                                 color = OrionColors.TextSecondary
                             )
                         }
                         Text(
-                            text = ownerEmp?.name ?: "UNCLAIMED",
+                            text = when (ownership) {
+                                Knowledge.Unknown -> "OWNERSHIP UNKNOWN"
+                                is Knowledge.Known -> ownership.value?.let { ownerEmp?.name ?: "UNKNOWN EMPIRE" } ?: "UNCLAIMED"
+                            },
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (ownerEmp != null) Color(ownerEmp.colorHex) else OrionColors.EmeraldSuccess,
+                            color = when {
+                                ownerEmp != null -> Color(ownerEmp.colorHex)
+                                ownership is Knowledge.Known<*> && ownership.value == null -> OrionColors.EmeraldSuccess
+                                else -> OrionColors.TextSecondary
+                            },
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
 
-                    val pOwner = planet.owner
                     when {
-                        pOwner == null -> {
-                            val colonyShipInOrbit = gameState.fleets.any { f ->
-                                f.empireId == gameState.playerEmpireId && f.originSystemId == system.id && f.targetSystemId == null &&
-                                    f.ships.any { it.designId == "colony_ship" && it.count > 0 }
+                        ownership is Knowledge.Unknown -> {
+                            Text("Current ownership is unavailable. Settle, combat, and invasion are disabled.", color = OrionColors.TextSecondary, style = MaterialTheme.typography.labelSmall)
+                        }
+                        knownOwner == null -> {
+                            val colonyShipInOrbit = if (online) {
+                                orbiting.any { fleet ->
+                                    (interaction?.board?.observation?.fleetCapabilities?.get(FleetId(fleet.id))?.colonyShips ?: 0) > 0
+                                }
+                            } else {
+                                gameState.fleets.any { f ->
+                                    f.empireId == gameState.playerEmpireId && f.originSystemId == system.id && f.targetSystemId == null &&
+                                        f.ships.any { it.designId == "colony_ship" && it.count > 0 }
+                                }
                             }
+                            val guardianClear = !online || system.guardian?.defeated != false
                             Button(
                                 onClick = { onColonizePlanet(system.id, planet.id) },
-                                enabled = colonyShipInOrbit,
+                                enabled = actionsEnabled && colonyShipInOrbit && guardianClear,
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = OrionColors.EmeraldSuccess, contentColor = Color(0xFF02160E))
                             ) {
@@ -753,7 +879,7 @@ private fun SystemInspectorContent(
                                 )
                             }
                         }
-                        pOwner == gameState.playerEmpireId -> {
+                        knownOwner == gameState.playerEmpireId -> {
                             OutlinedButton(
                                 onClick = onOpenColonyTab,
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -764,15 +890,18 @@ private fun SystemInspectorContent(
                         }
                         else -> {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                val atWar = playerEmpire?.status?.get(knownOwner) == DiplomaticStatus.WAR
                                 Button(
-                                    onClick = { onTriggerCombat(system.id, pOwner) },
-                                    enabled = escortsInOrbit,
+                                    onClick = {
+                                        if (online) onEngagePlanet(planet.id)
+                                        else onTriggerCombat(system.id, knownOwner)
+                                    },
+                                    enabled = actionsEnabled && escortsInOrbit,
                                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = OrionColors.AmberGold, contentColor = Color(0xFF1A1000))
                                 ) {
                                     Icon(Icons.Default.FlashOn, contentDescription = null)
                                     Spacer(Modifier.width(4.dp))
-                                    val atWar = playerEmpire?.status?.get(pOwner) == DiplomaticStatus.WAR
                                     Text(
                                         when {
                                             !escortsInOrbit -> "Warships In Orbit"
@@ -784,9 +913,10 @@ private fun SystemInspectorContent(
                                         maxLines = 1
                                     )
                                 }
+                                val guardianClear = !online || system.guardian?.defeated != false
                                 Button(
-                                    onClick = { onTriggerInvasion(system.id, planet.id, pOwner) },
-                                    enabled = transportsInOrbit > 0,
+                                    onClick = { onTriggerInvasion(system.id, planet.id, knownOwner) },
+                                    enabled = actionsEnabled && transportsInOrbit > 0 && guardianClear && (!online || atWar),
                                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = OrionColors.CrimsonDanger, contentColor = Color.White)
                                 ) {
@@ -805,12 +935,12 @@ private fun SystemInspectorContent(
             }
         }
 
-        if (isPlayerOwned) {
+        if (isPlayerOwned && isLive) {
             val sb = system.starbase
             val maxLvl = (sb?.level ?: 0) >= 3
             OutlinedButton(
                 onClick = { onBuildOrUpgradeStarbase(system.id) },
-                enabled = !maxLvl && (playerEmpire?.bc ?: 0) >= 150,
+                enabled = actionsEnabled && !maxLvl && (playerEmpire?.bc ?: 0) >= 150,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 border = BorderStroke(1.dp, OrionColors.AmberGold.copy(alpha = 0.7f))
             ) {
@@ -853,7 +983,7 @@ private fun SystemInspectorContent(
                             }
                             Button(
                                 onClick = { onDispatchFleet(fleet.id, system.id) },
-                                enabled = !alreadyHere && fleet.targetSystemId != system.id,
+                                enabled = actionsEnabled && !alreadyHere && fleet.targetSystemId != system.id,
                                 modifier = Modifier.heightIn(min = 48.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp)
                             ) {
@@ -867,6 +997,7 @@ private fun SystemInspectorContent(
                                 val active = fleet.formation == form
                                 TextButton(
                                     onClick = { onSetFleetFormation(fleet.id, form) },
+                                    enabled = actionsEnabled,
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                                     modifier = Modifier.height(30.dp)
                                 ) {

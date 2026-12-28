@@ -43,11 +43,15 @@ import com.stellarorion.strategy.domain.model.GameStateStatus
 import com.stellarorion.strategy.domain.model.MapOverlayMode
 import com.stellarorion.strategy.domain.model.RaceId
 import com.stellarorion.strategy.domain.model.TreatyKind
+import com.stellarorion.strategy.domain.view.*
+import com.stellarorion.strategy.network.*
 import com.stellarorion.strategy.ui.AppTab
+import com.stellarorion.strategy.ui.BoardInteraction
 import com.stellarorion.strategy.ui.GameViewModel
 import com.stellarorion.strategy.ui.LocalAnimationsEnabled
 import com.stellarorion.strategy.ui.LocalAppStrings
 import com.stellarorion.strategy.ui.LocalHapticsEnabled
+import com.stellarorion.strategy.ui.LocalBoardInteraction
 import com.stellarorion.strategy.ui.stringsFor
 import com.stellarorion.strategy.ui.components.*
 import com.stellarorion.strategy.ui.screens.*
@@ -85,7 +89,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun StellarOrionApp(vm: GameViewModel) {
     val accent = LocalHudAccent.current
-    val gameState by vm.gameState.collectAsState()
+    val board by vm.board.collectAsState()
+    val gameState = board.gameState
     val activeTab by vm.activeTab.collectAsState()
     val selectedSystemId by vm.selectedSystemId.collectAsState()
     val selectedCombatUnitId by vm.selectedCombatUnitId.collectAsState()
@@ -99,6 +104,11 @@ fun StellarOrionApp(vm: GameViewModel) {
     val mapOverlayMode by vm.mapOverlayMode.collectAsState()
     val showTurnSummary by vm.showTurnSummary.collectAsState()
     val mpState by vm.multiplayerState.collectAsState()
+    val tableScreen by vm.tableScreen.collectAsState()
+    val mpApplications by vm.multiplayerApplications.collectAsState()
+    val mpChat by vm.multiplayerChat.collectAsState()
+    val seatInvitations by vm.seatInvitations.collectAsState()
+    val pendingOrder by vm.pendingOrder.collectAsState()
     val prefs by vm.appPreferences.collectAsState()
     val str = LocalAppStrings.current
 
@@ -108,6 +118,23 @@ fun StellarOrionApp(vm: GameViewModel) {
     var showMultiplayer by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showEndTurnConfirm by remember { mutableStateOf(false) }
+
+    val tableOpen = mpState.isConnected
+    val canOrder = board.canMove && !pendingOrder
+    val canEndTurn = canOrder && if (board.source == BoardSource.LOCAL) {
+        gameState.status == GameStateStatus.PLAYING
+    } else {
+        (tableScreen as? TableScreen.Playing)?.view?.decision is MyDecision.Strategy
+    }
+    val canSave = !pendingOrder && gameState.status != GameStateStatus.TITLE &&
+        if (tableOpen) board.source == BoardSource.HOSTED_ONLINE && tableScreen is TableScreen.Playing else board.canSave
+    val canLoad = board.canLoad && !tableOpen
+    val canExport = canSave && board.canExport
+    val canImport = canLoad && board.canImport
+
+    LaunchedEffect(showSaveLoad, canSave, canLoad, canExport, canImport) {
+        if (showSaveLoad && !canSave && !canLoad && !canExport && !canImport) showSaveLoad = false
+    }
 
     LaunchedEffect(statusBanner) {
         if (statusBanner != null) {
@@ -119,6 +146,7 @@ fun StellarOrionApp(vm: GameViewModel) {
     val config = LocalConfiguration.current
     val isWide = config.screenWidthDp >= 720
 
+    CompositionLocalProvider(LocalBoardInteraction provides BoardInteraction(board, pendingOrder)) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -131,7 +159,8 @@ fun StellarOrionApp(vm: GameViewModel) {
                 onSaveCustomRace = { vm.saveCustomRaceConfig(it) },
                 onDeleteCustomRace = { vm.deleteCustomRaceConfig(it) },
                 onLaunchCampaign = { raceId, settings -> vm.startGame(raceId, settings) },
-                onOpenSaveLoad = { showSaveLoad = true },
+                launchEnabled = !tableOpen || (mpState.isHost && tableScreen is TableScreen.Lobby),
+                onOpenSaveLoad = { if (canLoad) showSaveLoad = true },
                 onOpenMultiplayer = { showMultiplayer = true },
                 onOpenSettings = { showSettings = true }
             )
@@ -149,9 +178,13 @@ fun StellarOrionApp(vm: GameViewModel) {
                     treasuryBc = playerEmpire?.bc ?: 0,
                     alloys = playerEmpire?.alloys ?: 0,
                     crisisActive = gameState.crisis.isActive,
+                    actingSeat = (tableScreen as? TableScreen.Playing)?.view?.public?.actingSeat,
+                    viewerSeat = (tableScreen as? TableScreen.Playing)?.view?.seat,
                     soundEnabled = soundEnabled,
                     mpConnected = mpState.isConnected,
                     isWide = isWide,
+                    nextTurnEnabled = canEndTurn,
+                    saveLoadEnabled = canSave || canLoad || canExport || canImport,
                     onNextTurn = {
                         if (prefs.confirmEndTurn) showEndTurnConfirm = true else vm.nextTurn()
                     },
@@ -292,12 +325,12 @@ fun StellarOrionApp(vm: GameViewModel) {
                     )
                 },
                 confirmButton = {
-                    Button(onClick = { vm.resolveProposal(true) }) {
+                    Button(onClick = { vm.resolveProposal(true) }, enabled = canOrder) {
                         Text(str.proposalAccept)
                     }
                 },
                 dismissButton = {
-                    OutlinedButton(onClick = { vm.resolveProposal(false) }) {
+                    OutlinedButton(onClick = { vm.resolveProposal(false) }, enabled = canOrder) {
                         Text(str.proposalDecline)
                     }
                 }
@@ -324,7 +357,9 @@ fun StellarOrionApp(vm: GameViewModel) {
                 onRotateUnit = { cw -> vm.rotateCombatUnit(cw) },
                 onAttackTarget = { vm.attackCombatTarget(it) },
                 onEndTacticalTurn = { vm.endTacticalTurn() },
-                onConcludeCombat = { vm.concludeCombat() }
+                onConcludeCombat = { vm.concludeCombat() },
+                actionsEnabled = canOrder,
+                online = board.source != BoardSource.LOCAL
             )
         }
 
@@ -334,7 +369,9 @@ fun StellarOrionApp(vm: GameViewModel) {
                 onSetTactic = { vm.setInvasionTactic(it) },
                 onBombard = { vm.bombardInvasion() },
                 onStepInvasion = { vm.stepInvasion() },
-                onConcludeInvasion = { vm.concludeInvasion() }
+                onConcludeInvasion = { vm.concludeInvasion() },
+                actionsEnabled = canOrder,
+                online = board.source != BoardSource.LOCAL
             )
         }
 
@@ -342,7 +379,8 @@ fun StellarOrionApp(vm: GameViewModel) {
             EventDialog(
                 event = ev,
                 onChoose = { vm.resolveEventChoice(it) },
-                onDismiss = { vm.dismissEvent() }
+                onDismiss = { vm.dismissEvent() },
+                actionsEnabled = canOrder
             )
         }
 
@@ -350,12 +388,22 @@ fun StellarOrionApp(vm: GameViewModel) {
             val activeEmp = gameState.empires.firstOrNull { it.id == gameState.playerEmpireId }
             MultiplayerDialog(
                 mpState = mpState,
+                tableScreen = tableScreen,
+                applications = mpApplications,
+                chatMessages = mpChat,
+                invitations = seatInvitations,
                 defaultPlayerName = activeEmp?.leader ?: "Commander",
                 defaultRace = activeEmp?.race ?: RaceId.TERRAN,
-                onHostMatch = { name, raceId, port -> vm.hostMultiplayer(name, raceId, port) },
-                onJoinMatch = { ip, port, name, raceId -> vm.joinMultiplayer(ip, port, name, raceId) },
-                onJoinRelay = { ip, port, room, name, raceId -> vm.joinRelayMultiplayer(ip, port, room, name, raceId) },
-                onJoinDiscovered = { host, name, raceId -> vm.joinDiscoveredDevice(host, name, raceId) },
+                defaultDirectAddress = vm.directAddressHint(),
+                onHostDirect = { label, name, raceId, bind, advertised, port ->
+                    vm.hostDirectMultiplayer(name, raceId, label, bind, advertised, port)
+                },
+                onHostRelay = { label, name, raceId, relay, port, pin, creatorCredential ->
+                    vm.hostRelayMultiplayer(name, raceId, label, relay, port, pin, creatorCredential)
+                },
+                onJoin = { invitation, name, raceId -> vm.joinMultiplayer(invitation, name, raceId) },
+                onGenerateInvitation = { vm.generateSeatInvitation(it) },
+                onDecide = { application, decision -> vm.decideMultiplayerApplication(application, decision) },
                 onScanStart = { vm.startDirectScan() },
                 onScanStop = { vm.stopDirectScan() },
                 onSendChat = { vm.sendMultiplayerChat(it) },
@@ -381,7 +429,7 @@ fun StellarOrionApp(vm: GameViewModel) {
                 title = { Text(str.confirmTurnTitle) },
                 text = { Text(str.confirmTurnText) },
                 confirmButton = {
-                    Button(onClick = { showEndTurnConfirm = false; vm.nextTurn() }) {
+                    Button(onClick = { showEndTurnConfirm = false; vm.nextTurn() }, enabled = canEndTurn) {
                         Text(str.endTurnNow)
                     }
                 },
@@ -396,10 +444,13 @@ fun StellarOrionApp(vm: GameViewModel) {
         if (showSaveLoad) {
             SaveLoadDialog(
                 slots = saveSlots,
-                canSaveCurrentGame = gameState.status != GameStateStatus.TITLE,
+                canSaveCurrentGame = canSave,
+                canLoadCurrentGame = canLoad,
+                canExport = canExport,
+                canImport = canImport,
                 onSaveSlot = { vm.saveToSlot(it) },
                 onLoadSlot = { vm.loadFromSlot(it) },
-                onExportJson = { vm.exportCampaignJson() },
+                onExportJson = { callback -> vm.exportCampaignJson(callback) },
                 onImportJson = { vm.importCampaignJson(it) },
                 onDismiss = { showSaveLoad = false }
             )
@@ -427,6 +478,7 @@ fun StellarOrionApp(vm: GameViewModel) {
             )
         }
     }
+    }
 }
 
 @Composable
@@ -451,6 +503,7 @@ private fun ActiveTabViewport(
             onDispatchFleet = { fId, targetId -> vm.dispatchFleet(fId, targetId) },
             onSetFleetFormation = { fId, form -> vm.setFleetFormation(fId, form) },
             onTriggerCombat = { sysId, empId -> vm.triggerCombat(sysId, empId) },
+            onEngagePlanet = { vm.engagePlanet(it) },
             onTriggerInvasion = { sysId, planetId, empId -> vm.triggerInvasion(sysId, planetId, empId) },
             onOpenColonyTab = { vm.selectTab(AppTab.COLONIES) }
         )
@@ -512,9 +565,13 @@ private fun TopTelemetryBar(
     treasuryBc: Int,
     alloys: Int,
     crisisActive: Boolean,
+    actingSeat: Seat?,
+    viewerSeat: Seat?,
     soundEnabled: Boolean,
     mpConnected: Boolean,
     isWide: Boolean,
+    nextTurnEnabled: Boolean,
+    saveLoadEnabled: Boolean,
     onNextTurn: () -> Unit,
     onToggleSound: () -> Unit,
     onOpenSaveLoad: () -> Unit,
@@ -565,7 +622,7 @@ private fun TopTelemetryBar(
                 IconButton(onClick = onOpenMultiplayer, modifier = Modifier.size(44.dp)) {
                     Icon(Icons.Default.Hub, contentDescription = "LAN Multiplayer", tint = if (mpConnected) OrionColors.EmeraldSuccess else OrionColors.TextSecondary)
                 }
-                IconButton(onClick = onOpenSaveLoad, modifier = Modifier.size(44.dp)) {
+                IconButton(onClick = onOpenSaveLoad, enabled = saveLoadEnabled, modifier = Modifier.size(44.dp)) {
                     Icon(Icons.Default.Save, contentDescription = "Save / Load / Sync", tint = accent)
                 }
                 if (isWide) {
@@ -626,6 +683,7 @@ private fun TopTelemetryBar(
                 Spacer(Modifier.width(4.dp))
                 Button(
                     onClick = onNextTurn,
+                    enabled = nextTurnEnabled,
                     modifier = Modifier.height(48.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF021017)),
                     shape = RoundedCornerShape(8.dp),
@@ -633,7 +691,15 @@ private fun TopTelemetryBar(
                 ) {
                     Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(if (isWide) str.nextTurn.uppercase() else str.turn.uppercase(), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Text(
+                        when {
+                            actingSeat == null -> if (isWide) str.nextTurn.uppercase() else str.turn.uppercase()
+                            actingSeat == viewerSeat -> "YOUR TURN"
+                            else -> "WAIT ${actingSeat.name}"
+                        },
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
+                    )
                 }
             }
         }

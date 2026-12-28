@@ -18,10 +18,12 @@ application {
 }
 
 tasks.jar {
+    dependsOn(":core:jar")
     manifest {
         attributes["Main-Class"] = "com.stellarorion.strategy.desktop.OrionDesktopAppKt"
     }
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA", "META-INF/*.EC", "META-INF/INDEX.LIST", "META-INF/versions/**")
     from(configurations.runtimeClasspath.get().map { if (it.isDirectory) it else zipTree(it) })
 }
 

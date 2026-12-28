@@ -8,9 +8,10 @@ import com.stellarorion.strategy.data.GameData
 import com.stellarorion.strategy.data.local.*
 import com.stellarorion.strategy.domain.engine.GameEngine
 import com.stellarorion.strategy.domain.model.*
-import com.stellarorion.strategy.network.DiscoveredHost
-import com.stellarorion.strategy.network.MultiplayerSyncManager
-import com.stellarorion.strategy.network.MultiplayerUiState
+import com.stellarorion.strategy.domain.order.*
+import com.stellarorion.strategy.domain.view.*
+import com.stellarorion.strategy.network.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -47,6 +48,17 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     private val _gameState = MutableStateFlow(GameState())
     val gameState: StateFlow<GameState> = _gameState.asStateFlow()
 
+    private var localRevision = 0L
+    private var localState: GameState
+        get() = _gameState.value
+        set(value) {
+            localRevision++
+            _board.value = localBoard(value, localRevision)
+            _gameState.value = value
+        }
+    private val _board = MutableStateFlow(localBoard(GameState()))
+    val board: StateFlow<UiGameBoard> = _board.asStateFlow()
+
     private val _activeTab = MutableStateFlow(AppTab.STARMAP)
     val activeTab: StateFlow<AppTab> = _activeTab.asStateFlow()
 
@@ -79,14 +91,52 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
-    private val mpManager = MultiplayerSyncManager(application) { remoteState ->
-        _gameState.value = remoteState
-        if (_selectedSystemId.value == null) {
-            _selectedSystemId.value = remoteState.systems.firstOrNull()?.id
-        }
-        _statusBanner.value = "Synced Online Turn ${remoteState.turn}"
-    }
+    private val mpManager = MultiplayerSyncManager(application)
     val multiplayerState: StateFlow<MultiplayerUiState> = mpManager.uiState
+    val multiplayerApplications: StateFlow<List<TableApplication>> = mpManager.applications
+    val multiplayerChat: StateFlow<List<TableChat>> = mpManager.chatMessages
+    val seatInvitations: StateFlow<Map<GuestSeat, String>> = mpManager.invitations
+
+    private data class OnlinePosition(
+        val generation: Long,
+        val position: TableScreen.Playing
+    )
+
+    private var onlinePosition: OnlinePosition? = null
+    private var onlineRevision = -1L
+    private val _tableScreen = MutableStateFlow<TableScreen?>(null)
+    val tableScreen: StateFlow<TableScreen?> = _tableScreen.asStateFlow()
+    private val _pendingOrder = MutableStateFlow(false)
+    val pendingOrder: StateFlow<Boolean> = _pendingOrder.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            mpManager.activeTable.collectLatest { active ->
+                onlinePosition = null
+                onlineRevision = -1L
+                _pendingOrder.value = false
+                _tableScreen.value = null
+                if (active == null) {
+                    if (_board.value.source != BoardSource.LOCAL) publishLocal(GameState())
+                    return@collectLatest
+                }
+                if (_board.value.source != BoardSource.LOCAL) publishLocal(GameState())
+                active.table.screen.collect { screen ->
+                    if (mpManager.activeTable.value?.generation != active.generation) return@collect
+                    _tableScreen.value = screen
+                    when (screen) {
+                        is TableScreen.Playing -> publishOnline(active, screen)
+                        TableScreen.Closed -> {
+                            onlinePosition = null
+                            _statusBanner.value = "Table closed. Rejoin with a fresh invitation."
+                            if (_board.value.source != BoardSource.LOCAL) publishLocal(GameState())
+                        }
+                        else -> onlinePosition = null
+                    }
+                }
+            }
+        }
+    }
 
     val saveSlots: StateFlow<List<SaveSlotEntity>> = dao.observeSaveSlots()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -145,50 +195,76 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun confirmHotseatHandoff() {
         sound.playClick()
+        if (mpManager.activeTable.value != null) return
         val state = _gameState.value
-        _gameState.value = state.copy(awaitingHotseatHandoff = false)
+        localState = state.copy(awaitingHotseatHandoff = false)
         val playerHome = state.systems.firstOrNull { s -> s.planets.any { it.owner == state.playerEmpireId } }
         if (playerHome != null) _selectedSystemId.value = playerHome.id
     }
 
     // ==================== MULTIPLAYER CONTROLS ====================
-    fun hostMultiplayer(name: String, raceId: RaceId, port: Int = 49490) {
+    fun hostDirectMultiplayer(
+        name: String,
+        raceId: RaceId,
+        label: String,
+        bindAddress: String,
+        advertisedAddress: String,
+        port: Int = DirectNet.DEFAULT_SESSION_PORT
+    ) {
         sound.playClick()
-        mpManager.hostMatch(name, raceId, port)
+        if (!canOpenTable()) return
+        mpManager.hostDirect(label, name, raceId, bindAddress, advertisedAddress, port)
     }
 
-    fun joinMultiplayer(ip: String, port: Int, name: String, raceId: RaceId) {
+    fun hostRelayMultiplayer(
+        name: String,
+        raceId: RaceId,
+        label: String,
+        relayAddress: String,
+        port: Int = DirectNet.DEFAULT_SESSION_PORT,
+        certificatePin: String,
+        creatorCredential: String
+    ) {
         sound.playClick()
-        mpManager.joinMatch(ip, port, name, raceId)
+        if (!canOpenTable()) return
+        mpManager.hostRelay(label, name, raceId, relayAddress, port, certificatePin, creatorCredential)
     }
 
-    fun joinRelayMultiplayer(serverIp: String, port: Int, roomCode: String, name: String, raceId: RaceId) {
+    fun joinMultiplayer(privateInvitation: String, name: String, raceId: RaceId) {
         sound.playClick()
-        mpManager.joinRelay(serverIp, port, roomCode, name, raceId)
+        if (!canOpenTable()) return
+        mpManager.joinWithInvitation(privateInvitation, name, raceId)
     }
+
+    private fun canOpenTable(): Boolean {
+        if (_gameState.value.status == GameStateStatus.TITLE) return true
+        _statusBanner.value = "Return to the title before opening an online table."
+        return false
+    }
+
+    fun directAddressHint(): String = mpManager.detectLocalIpAddress()
 
     fun startDirectScan() {
         sound.playClick()
         mpManager.startDirectScan()
     }
 
-    fun stopDirectScan() {
-        mpManager.stopDirectScan()
-    }
+    fun stopDirectScan() = mpManager.stopDirectScan()
 
-    fun joinDiscoveredDevice(host: DiscoveredHost, name: String, raceId: RaceId) {
-        sound.playClick()
-        mpManager.joinDiscovered(host, name, raceId)
-    }
+    fun generateSeatInvitation(seat: GuestSeat) = mpManager.createInvitation(seat)
 
-    fun sendMultiplayerChat(msg: String) {
-        val sender = _gameState.value.empires.firstOrNull { it.id == _gameState.value.playerEmpireId }?.name ?: "Commander"
-        mpManager.sendChat(sender, msg)
-    }
+    fun decideMultiplayerApplication(application: TableApplication, decision: Decision) =
+        mpManager.decide(application, decision)
+
+    fun sendMultiplayerChat(msg: String) = mpManager.sendChat(msg)
 
     fun disconnectMultiplayer() {
         sound.playClick()
         mpManager.disconnect()
+        onlinePosition = null
+        _pendingOrder.value = false
+        _tableScreen.value = null
+        if (_board.value.source != BoardSource.LOCAL) publishLocal(GameState())
     }
 
     // ==================== CUSTOM RACES ====================
@@ -210,22 +286,29 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startGame(raceId: RaceId, settings: GameSettings) {
         sound.playVictory()
-        val effectiveHumans = if (mpManager.uiState.value.isConnected) {
-            max(settings.humanPlayerCount, mpManager.uiState.value.lobbyPlayers.size).coerceIn(1, 4)
-        } else settings.humanPlayerCount
-
-        val initial = GameEngine.createNewGame(raceId, settings.copy(humanPlayerCount = effectiveHumans))
-        _gameState.value = initial
+        val active = mpManager.activeTable.value
+        if (active != null) {
+            if (active !is ActiveTable.Hosting) {
+                _statusBanner.value = "Only the host can start this campaign."
+            } else if (_tableScreen.value !is TableScreen.Lobby) {
+                _statusBanner.value = "The online campaign is not waiting in its lobby."
+            } else {
+                viewModelScope.launch {
+                    if (!mpManager.startHosted(raceId, settings)) {
+                        _statusBanner.value = "The host could not start the campaign. Resolve pending applications first."
+                    }
+                }
+            }
+            return
+        }
+        val initial = GameEngine.createNewGame(raceId, settings)
+        publishLocal(initial)
         _selectedSystemId.value = initial.systems.firstOrNull()?.id
         _activeTab.value = AppTab.STARMAP
         _showTurnSummary.value = false
 
-        if (mpManager.uiState.value.isConnected && mpManager.uiState.value.isHost) {
-            mpManager.broadcastCampaignState(initial, isStart = true)
-        }
-
         if (raceId == RaceId.CUSTOM) unlockAchievement("custom_empire")
-        if (effectiveHumans > 1) unlockAchievement("hotseat_launch")
+        if (settings.humanPlayerCount > 1) unlockAchievement("hotseat_launch")
 
         viewModelScope.launch {
             dao.clearLogs()
@@ -244,7 +327,17 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun returnToTitle() {
         sound.playClick()
-        _gameState.value = _gameState.value.copy(status = GameStateStatus.TITLE)
+        val wasOnline = mpManager.activeTable.value != null || _board.value.source != BoardSource.LOCAL
+        mpManager.disconnect()
+        onlinePosition = null
+        _pendingOrder.value = false
+        _tableScreen.value = null
+        if (wasOnline) {
+            publishLocal(GameState())
+            _selectedSystemId.value = null
+        } else {
+            localState = _gameState.value.copy(status = GameStateStatus.TITLE)
+        }
     }
 
     fun selectSystem(systemId: String?) {
@@ -254,14 +347,11 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun nextTurn() {
         sound.playTurnEnd()
+        if (submitOnline { Order.EndStrategyTurn }) return
         val prevTurn = _gameState.value.turn
         val result = GameEngine.processNextTurn(_gameState.value)
-        _gameState.value = result.nextState
+        publishLocal(result.nextState)
         if (result.nextState.status == GameStateStatus.VICTORY) unlockAchievement("victory_achieved")
-
-        if (mpManager.uiState.value.isConnected) {
-            mpManager.broadcastCampaignState(result.nextState)
-        }
 
         val prefs = _appPreferences.value
         if (prefs.autosaveEnabled &&
@@ -305,8 +395,9 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     // ==================== GOVERNMENT, POLICIES & LEADERS ====================
     fun setGovernment(gov: GovernmentType) {
         sound.playClick()
+        if (submitOnline { Order.Empire(EmpireOp.Government(gov)) }) return
         val state = _gameState.value
-        _gameState.value = state.copy(
+        localState = state.copy(
             empires = state.empires.map { if (it.id == state.playerEmpireId) it.copy(government = gov) else it }
         )
         _statusBanner.value = "Adopted ${gov.displayName}."
@@ -314,8 +405,11 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun togglePolicy(edict: PolicyEdict) {
         sound.playClick()
+        if (submitOnline { position ->
+            Order.Empire(EmpireOp.Policy(edict, on = edict !in position.view.me.policies))
+        }) return
         val state = _gameState.value
-        _gameState.value = state.copy(
+        localState = state.copy(
             empires = state.empires.map { emp ->
                 if (emp.id != state.playerEmpireId) emp else {
                     val next = if (emp.activePolicies.contains(edict)) emp.activePolicies - edict
@@ -328,6 +422,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun hireLeader(leaderId: String) {
         sound.playVictory()
+        if (submitOnline { Order.Empire(EmpireOp.Recruit(LeaderId(leaderId))) }) return
         val state = _gameState.value
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val candidate = player.availableLeaders.firstOrNull { it.id == leaderId } ?: return
@@ -351,7 +446,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val updatedFleets = if (hired.role == LeaderRole.ADMIRAL && autoTarget != null) {
             state.fleets.map { if (it.id == autoTarget) it.copy(admiralId = hired.id) else it }
         } else state.fleets
-        _gameState.value = state.copy(empires = updatedEmpires, fleets = updatedFleets)
+        localState = state.copy(empires = updatedEmpires, fleets = updatedFleets)
         unlockAchievement("hire_leader")
         _statusBanner.value = "Recruited ${hired.name} (${hired.role.displayName})."
     }
@@ -359,6 +454,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     // ==================== COLONIZATION & STARMAP ====================
     fun colonizePlanet(systemId: String, planetId: String) {
         sound.playClick()
+        if (submitOnline { Order.AtPlanet(PlanetId(planetId), OrbitOp.SETTLE) }) return
         val state = _gameState.value
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         // Colonization requires a colony ship in orbit of the target system; it is consumed on use.
@@ -403,7 +499,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (ships.isEmpty()) null else f.copy(ships = ships)
         }
-        _gameState.value = state.copy(systems = updatedSystems, fleets = updatedFleets)
+        localState = state.copy(systems = updatedSystems, fleets = updatedFleets)
         unlockAchievement("first_colony")
         logMessage("Colonized new planet in ${systemName(systemId)} (colony ship consumed).")
         _statusBanner.value = "Colony established in ${systemName(systemId)}."
@@ -411,6 +507,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun scanAnomaly(systemId: String) {
         sound.playVictory()
+        if (submitOnline { Order.System(BeaconId(systemId), SystemOp.SCAN) }) return
         val state = _gameState.value
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val sys = state.systems.firstOrNull { it.id == systemId } ?: return
@@ -435,13 +532,14 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             if (it.id == systemId) it.copy(anomalyScannedBy = it.anomalyScannedBy + player.id, exploredBy = (it.exploredBy + player.id).distinct())
             else it
         }
-        _gameState.value = state.copy(empires = updatedEmpires, systems = updatedSystems)
+        localState = state.copy(empires = updatedEmpires, systems = updatedSystems)
         _statusBanner.value = "Anomaly scanned: ${anomaly.rewardDesc}"
         logMessage("Scanned ${anomaly.title} in ${sys.name}: ${anomaly.rewardDesc}.")
     }
 
     fun buildMiningStation(systemId: String) {
         sound.playClick()
+        if (submitOnline { Order.System(BeaconId(systemId), SystemOp.MINE) }) return
         val state = _gameState.value
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val sys = state.systems.firstOrNull { it.id == systemId } ?: return
@@ -456,12 +554,13 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val updatedEmpires = state.empires.map {
             if (it.id == player.id) it.copy(bc = it.bc - 100) else it
         }
-        _gameState.value = state.copy(systems = updatedSystems, empires = updatedEmpires)
+        localState = state.copy(systems = updatedSystems, empires = updatedEmpires)
         _statusBanner.value = "Asteroid Mining Rig operational (+10 Alloys, +12 BC/turn)."
     }
 
     fun buildOrUpgradeStarbase(systemId: String) {
         sound.playClick()
+        if (submitOnline { Order.System(BeaconId(systemId), SystemOp.STARBASE) }) return
         val state = _gameState.value
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val sys = state.systems.firstOrNull { it.id == systemId }
@@ -487,13 +586,14 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         val updatedEmpires = state.empires.map { if (it.id == player.id) it.copy(bc = it.bc - 150) else it }
-        _gameState.value = state.copy(systems = updatedSystems, empires = updatedEmpires)
+        localState = state.copy(systems = updatedSystems, empires = updatedEmpires)
         unlockAchievement("first_starbase")
         logMessage("Starbase constructed/upgraded at ${systemName(systemId)}.")
     }
 
     fun dispatchFleet(fleetId: String, targetSystemId: String) {
         sound.playClick()
+        if (submitOnline { Order.Fleet(FleetId(fleetId), FleetOp.Send(BeaconId(targetSystemId))) }) return
         val state = _gameState.value
         val targetSys = state.systems.firstOrNull { it.id == targetSystemId }
         val fleet = state.fleets.firstOrNull { it.id == fleetId } ?: return
@@ -509,15 +609,16 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 f.copy(targetSystemId = targetSystemId, progress = 0, currentTurn = 0, totalTurns = travelTurns, autoExplore = false)
             } else f
         }
-        _gameState.value = state.copy(fleets = updatedFleets)
+        localState = state.copy(fleets = updatedFleets)
         val targetName = targetSys?.name ?: targetSystemId
         _statusBanner.value = if (isWormholeJump) "Wormhole transit initiated to $targetName (1 Turn)!" else "Fleet dispatched toward $targetName."
     }
 
     fun setFleetFormation(fleetId: String, formation: BattleFormation) {
         sound.playClick()
+        if (submitOnline { Order.Fleet(FleetId(fleetId), FleetOp.Formation(formation)) }) return
         val state = _gameState.value
-        _gameState.value = state.copy(
+        localState = state.copy(
             fleets = state.fleets.map { if (it.id == fleetId) it.copy(formation = formation) else it }
         )
         _statusBanner.value = "Formation set: ${formation.displayName}"
@@ -525,14 +626,19 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleFleetAutoExplore(fleetId: String) {
         sound.playClick()
+        if (submitOnline { position ->
+            val current = position.view.ownFleets.firstOrNull { it.id.value == fleetId }?.exploring ?: return@submitOnline null
+            Order.Fleet(FleetId(fleetId), FleetOp.Explore(!current))
+        }) return
         val state = _gameState.value
-        _gameState.value = state.copy(
+        localState = state.copy(
             fleets = state.fleets.map { if (it.id == fleetId) it.copy(autoExplore = !it.autoExplore) else it }
         )
     }
 
     fun mergeFleetsInSystem(systemId: String) {
         sound.playClick()
+        if (submitOnline { Order.System(BeaconId(systemId), SystemOp.MERGE) }) return
         val state = _gameState.value
         val playerFleetsHere = state.fleets.filter {
             it.empireId == state.playerEmpireId && it.originSystemId == systemId && it.targetSystemId == null
@@ -549,13 +655,19 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             ships = combinedShips.entries.map { FleetShip(it.key, it.value) }
         )
         val mergedIds = playerFleetsHere.drop(1).map { it.id }.toSet()
-        _gameState.value = state.copy(
+        localState = state.copy(
             fleets = state.fleets.filterNot { mergedIds.contains(it.id) }.map { if (it.id == master.id) master else it }
         )
         _statusBanner.value = "Merged ${playerFleetsHere.size} task forces into Armada ${master.id.takeLast(4).uppercase()}!"
     }
 
     fun updateColonySliders(planetId: String, food: Int, prod: Int, research: Int) {
+        if (submitOnline {
+            Order.Colony(
+                PlanetId(planetId),
+                ColonyOp.Allocate(Weight.from(food), Weight.from(prod), Weight.from(research))
+            )
+        }) return
         val total = (food + prod + research).coerceAtLeast(1)
         val normFood = ((food * 100f) / total).toInt().coerceIn(0, 100)
         val normProd = ((prod * 100f) / total).toInt().coerceIn(0, 100)
@@ -568,13 +680,17 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 }
             )
         }
-        _gameState.value = state.copy(systems = updatedSystems)
+        localState = state.copy(systems = updatedSystems)
     }
 
     fun toggleAutoGovernor(planetId: String) {
         sound.playClick()
+        if (submitOnline { position ->
+            val current = position.view.ownColonies.firstOrNull { it.id.value == planetId }?.governor ?: return@submitOnline null
+            Order.Colony(PlanetId(planetId), ColonyOp.Governor(!current))
+        }) return
         val state = _gameState.value
-        _gameState.value = state.copy(
+        localState = state.copy(
             systems = state.systems.map { sys ->
                 sys.copy(planets = sys.planets.map { p -> if (p.id == planetId) p.copy(autoGovernor = !p.autoGovernor) else p })
             }
@@ -583,29 +699,36 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun queueBuilding(planetId: String, buildingType: BuildingType) {
         sound.playClick()
+        if (submitOnline { Order.Colony(PlanetId(planetId), ColonyOp.Enqueue(Project.Building(buildingType))) }) return
         val bDef = GameData.BUILDINGS[buildingType] ?: return
         enqueueItem(planetId, BuildQueueItem(BuildItemType.BUILDING, buildingType.name, 0, bDef.cost))
     }
 
     fun queueShip(planetId: String, hullSize: HullSize) {
         sound.playClick()
+        if (submitOnline { Order.Colony(PlanetId(planetId), ColonyOp.Enqueue(Project.Hull(hullSize))) }) return
         val hDef = GameData.SHIP_HULLS[hullSize] ?: return
         enqueueItem(planetId, BuildQueueItem(BuildItemType.SHIP, hullSize.name.lowercase(), 0, hDef.cost))
     }
 
     fun queueCustomShip(planetId: String, design: ShipDesign) {
         sound.playClick()
+        if (submitOnline {
+            Order.Colony(PlanetId(planetId), ColonyOp.Enqueue(Project.Blueprint(DesignId(design.id))))
+        }) return
         enqueueItem(planetId, BuildQueueItem(BuildItemType.SHIP, design.name, 0, design.cost, designId = design.id))
     }
 
     fun queueTerraform(planetId: String) {
         sound.playClick()
+        if (submitOnline { Order.Colony(PlanetId(planetId), ColonyOp.Enqueue(Project.Terraform)) }) return
         enqueueItem(planetId, BuildQueueItem(BuildItemType.TERRAFORM, "Planetary Terraforming", 0, 220))
         unlockAchievement("terraform_world")
     }
 
     fun queueMegastructure(planetId: String, type: MegastructureType) {
         sound.playVictory()
+        if (submitOnline { Order.Colony(PlanetId(planetId), ColonyOp.Enqueue(Project.Mega(type))) }) return
         enqueueItem(planetId, BuildQueueItem(BuildItemType.MEGASTRUCTURE, type.name, 0, type.cost))
         unlockAchievement("megastructure_built")
     }
@@ -622,12 +745,13 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 }
             )
         }
-        _gameState.value = state.copy(systems = updatedSystems)
+        localState = state.copy(systems = updatedSystems)
         _statusBanner.value = "Queued ${item.itemId} on colony."
     }
 
     fun rushBuyBuild(planetId: String) {
         sound.playClick()
+        if (submitOnline { Order.Colony(PlanetId(planetId), ColonyOp.Rush) }) return
         val state = _gameState.value
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val planet = state.systems.flatMap { it.planets }.firstOrNull { it.id == planetId } ?: return
@@ -646,28 +770,31 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         val updatedEmpires = state.empires.map { if (it.id == player.id) it.copy(bc = it.bc - bcCost) else it }
-        _gameState.value = state.copy(systems = updatedSystems, empires = updatedEmpires)
+        localState = state.copy(systems = updatedSystems, empires = updatedEmpires)
         _statusBanner.value = "Rush-bought ${cur.itemId} for $bcCost BC! Completes next turn."
     }
 
     fun setTaxRate(rate: Int) {
+        if (submitOnline { Order.Empire(EmpireOp.Tax(TaxPercent.from(rate))) }) return
         val clamped = rate.coerceIn(0, 50)
         val state = _gameState.value
-        _gameState.value = state.copy(
+        localState = state.copy(
             empires = state.empires.map { if (it.id == state.playerEmpireId) it.copy(taxRate = clamped) else it }
         )
     }
 
     fun setResearchDirective(directive: ResearchDirective) {
         sound.playClick()
+        if (submitOnline { Order.Empire(EmpireOp.Directive(directive)) }) return
         val state = _gameState.value
-        _gameState.value = state.copy(
+        localState = state.copy(
             empires = state.empires.map { if (it.id == state.playerEmpireId) it.copy(researchDirective = directive) else it }
         )
     }
 
     fun selectResearch(techId: String) {
         sound.playClick()
+        if (submitOnline { Order.Empire(EmpireOp.Research(TechId(techId))) }) return
         val state = _gameState.value
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val tech = GameData.TECHNOLOGIES.firstOrNull { it.id == techId } ?: return
@@ -681,12 +808,23 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val bank = player.researchPoints
-        _gameState.value = GameEngine.selectResearch(state, techId)
+        localState = GameEngine.selectResearch(state, techId)
         _statusBanner.value = if (bank > 0) "Researching ${tech.name} (+$bank banked RP applied)." else "Now researching ${tech.name}."
     }
 
     fun saveShipDesign(name: String, hull: HullSize, components: List<String>, attack: Int, defense: Int, hp: Int, cost: Int) {
         sound.playClick()
+        if (submitOnline {
+            Order.Empire(
+                EmpireOp.Blueprint(
+                    BlueprintSpec.from(
+                        DisplayName.parse(name.ifBlank { "Custom ${hull.name}" }),
+                        hull,
+                        components.map(::ComponentId)
+                    )
+                )
+            )
+        }) return
         val state = _gameState.value
         val resolvedComps = components.mapNotNull { id -> GameData.SHIP_COMPONENTS.firstOrNull { it.id == id } }
         val special = resolvedComps.firstOrNull { it.special != SpecialModule.NONE }?.special ?: SpecialModule.NONE
@@ -707,12 +845,22 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val updatedEmpires = state.empires.map { emp ->
             if (emp.id == state.playerEmpireId) emp.copy(customDesigns = emp.customDesigns + design) else emp
         }
-        _gameState.value = state.copy(empires = updatedEmpires)
+        localState = state.copy(empires = updatedEmpires)
         _statusBanner.value = "Blueprint '${design.name}' saved to imperial dockyards."
     }
 
     fun tradeMarketResource(resource: String, buy: Boolean) {
         sound.playClick()
+        if (submitOnline {
+            val mapped = when (resource) {
+                "alloys" -> Resource.ALLOYS
+                "neutronium" -> Resource.NEUTRONIUM
+                "xenon" -> Resource.XENON
+                "antimatter" -> Resource.ANTIMATTER
+                else -> return@submitOnline null
+            }
+            Order.Empire(EmpireOp.Market(mapped, if (buy) MarketSide.BUY else MarketSide.SELL))
+        }) return
         val state = _gameState.value
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val updated = when (resource) {
@@ -730,18 +878,20 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             _statusBanner.value = "Insufficient funds or resource stock for market exchange."
             return
         }
-        _gameState.value = state.copy(empires = state.empires.map { if (it.id == player.id) updated else it })
+        localState = state.copy(empires = state.empires.map { if (it.id == player.id) updated else it })
         _statusBanner.value = "${if (buy) "Purchased" else "Sold"} $resource on Galactic Market."
     }
 
     fun declareWar(targetEmpireId: String) {
         sound.playClick()
+        if (submitTreaty(targetEmpireId, TreatyIntent.DECLARE_WAR)) return
         updateDiplomacy(targetEmpireId, DiplomaticStatus.WAR, -100)
         logMessage("War declared against ${empireName(targetEmpireId)}!")
     }
 
     fun proposePeace(targetEmpireId: String) {
         sound.playClick()
+        if (submitTreaty(targetEmpireId, TreatyIntent.PROPOSE_PEACE)) return
         val state = _gameState.value
         val target = state.empires.firstOrNull { it.id == targetEmpireId } ?: return
         // An empire whose fleets hold the upper hand keeps fighting; otherwise it signs.
@@ -757,6 +907,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun formAlliance(targetEmpireId: String) {
+        if (submitTreaty(targetEmpireId, TreatyIntent.ALLY)) return
         val state = _gameState.value
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val target = state.empires.firstOrNull { it.id == targetEmpireId } ?: return
@@ -772,6 +923,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun signNonAggressionPact(targetEmpireId: String) {
+        if (submitTreaty(targetEmpireId, TreatyIntent.NON_AGGRESSION)) return
         val state = _gameState.value
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val target = state.empires.firstOrNull { it.id == targetEmpireId } ?: return
@@ -787,6 +939,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun signTradeTreaty(targetEmpireId: String) {
         sound.playClick()
+        if (submitTreaty(targetEmpireId, TreatyIntent.TRADE)) return
         val state = _gameState.value
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val target = state.empires.firstOrNull { it.id == targetEmpireId } ?: return
@@ -800,7 +953,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val routeId = "tr_${UUID.randomUUID().toString().take(6)}"
-        _gameState.value = state.copy(
+        localState = state.copy(
             empires = state.empires.map { emp ->
                 when (emp.id) {
                     player.id -> emp.copy(
@@ -816,13 +969,13 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         )
-        syncMpState()
         logMessage("Trade pact signed with ${empireName(targetEmpireId)} (+35 BC/turn).")
         _statusBanner.value = "Trade pact with ${empireName(targetEmpireId)}: +35 BC/turn."
     }
 
     fun proposeResearchPact(targetEmpireId: String) {
         sound.playClick()
+        if (submitTreaty(targetEmpireId, TreatyIntent.RESEARCH_PACT)) return
         val state = _gameState.value
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val target = state.empires.firstOrNull { it.id == targetEmpireId } ?: return
@@ -833,7 +986,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             logMessage("Research pact rejected by ${empireName(targetEmpireId)}.")
             return
         }
-        _gameState.value = state.copy(
+        localState = state.copy(
             empires = state.empires.map { emp ->
                 when (emp.id) {
                     player.id -> emp.copy(
@@ -848,7 +1001,6 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         )
-        syncMpState()
         logMessage("Research pact signed with ${empireName(targetEmpireId)} (+8% research per pact).")
         _statusBanner.value = "Research pact with ${empireName(targetEmpireId)}: +8% RP."
     }
@@ -856,6 +1008,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     /** Betrayal: tear up every treaty with the target. Reputation tanks across the galaxy. */
     fun breakTreaty(targetEmpireId: String) {
         sound.playClick()
+        if (submitTreaty(targetEmpireId, TreatyIntent.BREAK_TREATY)) return
         val state = _gameState.value
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val hadTreaties = player.tradeRoutes.any { it.partnerEmpireId == targetEmpireId } ||
@@ -866,7 +1019,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val wasAllied = player.status[targetEmpireId] == DiplomaticStatus.ALLIANCE
-        _gameState.value = state.copy(
+        localState = state.copy(
             empires = state.empires.map { emp ->
                 when (emp.id) {
                     player.id -> emp.copy(
@@ -888,15 +1041,21 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         )
-        syncMpState()
         logMessage("TREACHERY: Treaties with ${empireName(targetEmpireId)} broken${if (wasAllied) " — war!" else ""}. Galaxy reputation damaged.")
         _statusBanner.value = "Treaties with ${empireName(targetEmpireId)} broken${if (wasAllied) " — WAR!" else ""}. Other empires distrust you now."
     }
 
     /** Answer an AI treaty offer (accept = sign the same treaty the player could sign). */
     fun resolveProposal(accept: Boolean) {
+        if (submitOnline { position ->
+            val proposal = position.view.public.pendingProposal ?: return@submitOnline null
+            Order.Contact(
+                EmpireId(proposal.from.value),
+                ForeignOp.Treaty(if (accept) TreatyIntent.ACCEPT_PROPOSAL else TreatyIntent.DECLINE_PROPOSAL)
+            )
+        }) return
         val proposal = _gameState.value.pendingProposal ?: return
-        _gameState.value = _gameState.value.copy(pendingProposal = null)
+        localState = _gameState.value.copy(pendingProposal = null)
         if (accept) {
             when (proposal.kind) {
                 TreatyKind.TRADE -> signTradeTreaty(proposal.fromEmpireId)
@@ -917,6 +1076,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun executeEspionageMission(targetEmpireId: String, mission: EspionageMission) {
         sound.playClick()
+        if (submitOnline { Order.Contact(EmpireId(targetEmpireId), ForeignOp.Spy(mission)) }) return
         val state = _gameState.value
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         if (player.espionagePoints < mission.costEp) {
@@ -977,11 +1137,15 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 if (emp.id == targetEmpireId) emp.copy(relations = emp.relations + (player.id to ((emp.relations[player.id] ?: 0) - 15))) else emp
             }
         }
-        _gameState.value = state.copy(empires = updatedEmpires, systems = updatedSystems)
+        localState = state.copy(empires = updatedEmpires, systems = updatedSystems)
     }
 
     fun voteSenate(inFavor: Boolean) {
         sound.playVictory()
+        if (submitOnline { position ->
+            val resolution = position.view.public.senate.resolution ?: return@submitOnline null
+            Order.Ballot(resolution.id, inFavor)
+        }) return
         val state = _gameState.value
         val res = state.senate.activeResolution ?: return
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
@@ -1009,8 +1173,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         if (passed && res.effectCode == "res_peace_summit") {
             nextState = GameEngine.enactPeaceSummit(nextState)
         }
-        _gameState.value = nextState
-        syncMpState()
+        localState = nextState
         unlockAchievement("senate_vote")
         _statusBanner.value = if (passed) "Senate passed '${res.title}' ($votesFor–$votesAgainst)!" else "Senate rejected '${res.title}' ($votesFor–$votesAgainst)."
         logMessage("Galactic Senate ${if (passed) "enacted" else "defeated"} ${res.title} ($votesFor–$votesAgainst). Your weight: ${GameEngine.senateVoteWeight(player, state.systems, president)}.")
@@ -1031,19 +1194,30 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 else -> emp
             }
         }
-        _gameState.value = state.copy(empires = updatedEmpires)
-        syncMpState()
-    }
-
-    /** Push the current state to all multiplayer peers (treaties are shared state). */
-    private fun syncMpState() {
-        if (mpManager.uiState.value.isConnected) {
-            mpManager.broadcastCampaignState(_gameState.value)
-        }
+        localState = state.copy(empires = updatedEmpires)
     }
 
     // ==================== COMBAT & INVASION ====================
+    fun engagePlanet(planetId: String) {
+        sound.playLaser()
+        if (submitOnline { Order.AtPlanet(PlanetId(planetId), OrbitOp.ENGAGE) }) return
+        _statusBanner.value = "Planet engagement is available only at an online table."
+    }
+
     fun triggerCombat(systemId: String, enemyEmpireId: String) {
+        if (mpManager.activeTable.value != null) {
+            val planetId = onlinePosition?.position?.view?.surveys
+                ?.firstOrNull { it.at.value == systemId }
+                ?.planets?.firstOrNull { sighting ->
+                    val occupation = onlinePosition?.position?.view?.surveys
+                        ?.firstOrNull { it.at.value == systemId }?.live?.occupations
+                        ?.firstOrNull { it.planet == sighting.id }
+                    occupation?.ruler?.value == enemyEmpireId
+                }?.id?.value
+            if (planetId != null) engagePlanet(planetId)
+            else _statusBanner.value = "Select a currently observed enemy planet to engage."
+            return
+        }
         val state = _gameState.value
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val enemy = state.empires.firstOrNull { it.id == enemyEmpireId } ?: return
@@ -1060,7 +1234,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         if (!GameEngine.isAtWar(player, enemy)) updateDiplomacy(enemyEmpireId, DiplomaticStatus.WAR, -100)
         val combat = GameEngine.createCombatState(systemId, player.id, enemyEmpireId, _gameState.value) ?: return
         _selectedCombatUnitId.value = combat.units.firstOrNull { it.empireId == player.id }?.id
-        _gameState.value = _gameState.value.copy(activeCombat = combat)
+        localState = _gameState.value.copy(activeCombat = combat)
         unlockAchievement("first_battle")
     }
 
@@ -1070,56 +1244,75 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun moveCombatUnit(targetX: Int, targetY: Int) {
+        if (submitOnline {
+            Order.Battle(BattleOp.Move(UnitId(_selectedCombatUnitId.value ?: return@submitOnline null), Cell.at(targetX, targetY)))
+        }) return
         val combat = _gameState.value.activeCombat ?: return
         val unitId = _selectedCombatUnitId.value ?: return
         val updated = GameEngine.moveTacticalUnit(combat, unitId, targetX, targetY)
         if (updated != combat) {
             sound.playClick()
-            _gameState.value = _gameState.value.copy(activeCombat = updated)
+            localState = _gameState.value.copy(activeCombat = updated)
         }
     }
 
     fun overdriveCombatUnit() {
+        if (submitOnline {
+            Order.Battle(BattleOp.Boost(UnitId(_selectedCombatUnitId.value ?: return@submitOnline null)))
+        }) return
         val combat = _gameState.value.activeCombat ?: return
         val unitId = _selectedCombatUnitId.value ?: return
         val updated = GameEngine.activateOverdrive(combat, unitId)
         if (updated != combat) {
             sound.playLaser()
-            _gameState.value = _gameState.value.copy(activeCombat = updated)
+            localState = _gameState.value.copy(activeCombat = updated)
         }
     }
 
     fun rotateCombatUnit(clockwise: Boolean) {
+        if (submitOnline {
+            Order.Battle(BattleOp.Rotate(UnitId(_selectedCombatUnitId.value ?: return@submitOnline null), clockwise))
+        }) return
         val combat = _gameState.value.activeCombat ?: return
         val unitId = _selectedCombatUnitId.value ?: return
         val updated = GameEngine.rotateTacticalUnit(combat, unitId, clockwise)
         if (updated != combat) {
             sound.playClick()
-            _gameState.value = _gameState.value.copy(activeCombat = updated)
+            localState = _gameState.value.copy(activeCombat = updated)
         }
     }
 
     fun attackCombatTarget(targetUnitId: String) {
+        if (submitOnline {
+            Order.Battle(
+                BattleOp.Fire(
+                    UnitId(_selectedCombatUnitId.value ?: return@submitOnline null),
+                    UnitId(targetUnitId)
+                )
+            )
+        }) return
         val combat = _gameState.value.activeCombat ?: return
         val attackerId = _selectedCombatUnitId.value ?: return
         sound.playLaser()
         sound.playExplosion()
         val updated = GameEngine.resolveTacticalAttack(combat, attackerId, targetUnitId)
         if (updated.winner == _gameState.value.playerEmpireId) sound.playVictory()
-        _gameState.value = _gameState.value.copy(activeCombat = updated)
+        localState = _gameState.value.copy(activeCombat = updated)
         _selectedCombatUnitId.value = updated.units.firstOrNull { it.empireId == _gameState.value.playerEmpireId && !it.hasActed }?.id
     }
 
     fun endTacticalTurn() {
+        if (submitOnline { Order.Battle(BattleOp.EndRound) }) return
         val combat = _gameState.value.activeCombat ?: return
         sound.playClick()
         val updated = GameEngine.endTacticalTurn(combat, _gameState.value.playerEmpireId)
-        _gameState.value = _gameState.value.copy(activeCombat = updated)
+        localState = _gameState.value.copy(activeCombat = updated)
         _selectedCombatUnitId.value = updated.units.firstOrNull { it.empireId == _gameState.value.playerEmpireId }?.id
     }
 
     fun concludeCombat() {
         sound.playClick()
+        if (submitOnline { Order.Battle(BattleOp.Close) }) return
         val state = _gameState.value
         val combat = state.activeCombat
         if (combat?.winner != null) {
@@ -1131,14 +1324,15 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                     f.copy(ships = f.ships.map { it.copy(xp = it.xp + 30, vetLevel = min(3, (it.xp + 30) / 30)) })
                 } else f
             }
-            _gameState.value = state.copy(fleets = updatedFleets, activeCombat = null)
+            localState = state.copy(fleets = updatedFleets, activeCombat = null)
             logMessage("Orbital battle at ${systemName(combat.systemId)} concluded.")
         } else {
-            _gameState.value = state.copy(activeCombat = null)
+            localState = state.copy(activeCombat = null)
         }
     }
 
     fun triggerInvasion(systemId: String, planetId: String, enemyEmpireId: String) {
+        if (submitOnline { Order.AtPlanet(PlanetId(planetId), OrbitOp.LAND) }) return
         val state = _gameState.value
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val planet = state.systems.firstOrNull { it.id == systemId }?.planets?.firstOrNull { it.id == planetId } ?: return
@@ -1164,31 +1358,35 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             transportsCommitted = transports,
             log = listOf("Planetary ground invasion commenced!${if (shieldStrength > 0) " Planetary shields active ($shieldStrength)." else ""}")
         )
-        _gameState.value = state.copy(activeInvasion = invasion)
+        localState = state.copy(activeInvasion = invasion)
     }
 
     fun setInvasionTactic(tactic: InvasionTactic) {
         sound.playClick()
+        if (submitOnline { Order.Landing(LandingOp.Tactic(tactic)) }) return
         val inv = _gameState.value.activeInvasion ?: return
-        _gameState.value = _gameState.value.copy(activeInvasion = inv.copy(tactic = tactic))
+        localState = _gameState.value.copy(activeInvasion = inv.copy(tactic = tactic))
     }
 
     fun bombardInvasion() {
+        if (submitOnline { Order.Landing(LandingOp.Bombard) }) return
         val inv = _gameState.value.activeInvasion ?: return
         sound.playExplosion()
-        _gameState.value = _gameState.value.copy(activeInvasion = GameEngine.applyOrbitalBombardment(inv))
+        localState = _gameState.value.copy(activeInvasion = GameEngine.applyOrbitalBombardment(inv))
     }
 
     fun stepInvasion() {
+        if (submitOnline { Order.Landing(LandingOp.Wave) }) return
         val inv = _gameState.value.activeInvasion ?: return
         sound.playLaser()
         sound.playExplosion()
         val updated = GameEngine.resolveInvasionRound(inv)
         if (updated.isFinished && updated.success) sound.playVictory()
-        _gameState.value = _gameState.value.copy(activeInvasion = updated)
+        localState = _gameState.value.copy(activeInvasion = updated)
     }
 
     fun concludeInvasion() {
+        if (submitOnline { Order.Landing(LandingOp.Close) }) return
         val inv = _gameState.value.activeInvasion ?: return
         sound.playClick()
         val state = _gameState.value
@@ -1225,7 +1423,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 }
             )
         }
-        _gameState.value = state.copy(systems = updatedSystems, fleets = updatedFleets, activeInvasion = null)
+        localState = state.copy(systems = updatedSystems, fleets = updatedFleets, activeInvasion = null)
         if (inv.success) {
             unlockAchievement("first_invasion")
             logMessage("Conquered colony in ${systemName(inv.systemId)} via ground invasion!")
@@ -1234,21 +1432,64 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resolveEventChoice(choiceId: String) {
         sound.playVictory()
-        _gameState.value = GameEngine.applyEventChoice(_gameState.value, choiceId)
+        if (submitOnline { position ->
+            val event = position.view.decision as? MyDecision.Event ?: return@submitOnline null
+            Order.Event(event.id, EventOp.Choose(ChoiceId(choiceId)))
+        }) return
+        localState = GameEngine.applyEventChoice(_gameState.value, choiceId)
     }
 
     fun dismissEvent() {
         sound.playClick()
-        _gameState.value = _gameState.value.copy(activeEvent = null)
+        if (submitOnline { position ->
+            val event = position.view.decision as? MyDecision.Event ?: return@submitOnline null
+            Order.Event(event.id, EventOp.Acknowledge)
+        }) return
+        localState = _gameState.value.copy(activeEvent = null)
     }
 
     fun saveToSlot(slotId: Int) {
         sound.playClick()
-        val state = _gameState.value
-        val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
+        val source = _board.value.source
+        val generation = mpManager.sessionGeneration
+        val active = mpManager.activeTable.value
+        if (active == null && _gameState.value.status == GameStateStatus.TITLE) {
+            _statusBanner.value = "Start a campaign before saving."
+            return
+        }
+        if (source == BoardSource.JOINED_ONLINE || active is ActiveTable.Joined) {
+            _statusBanner.value = "Online guests cannot save a seat view."
+            return
+        }
+        if (active != null && source != BoardSource.HOSTED_ONLINE) {
+            _statusBanner.value = "Start the hosted campaign before saving."
+            return
+        }
+        val hostEmpireId = if (active is ActiveTable.Hosting) {
+            onlinePosition
+                ?.takeIf { it.generation == active.generation }
+                ?.position?.view?.me?.card?.id?.value
+        } else {
+            null
+        }
         viewModelScope.launch {
+            val state = when (active) {
+                null -> _gameState.value
+                is ActiveTable.Hosting -> mpManager.snapshotForLocalSave()
+                is ActiveTable.Joined -> null
+            }
+            if (state == null || generation != mpManager.sessionGeneration) {
+                _statusBanner.value = "The campaign snapshot is no longer available."
+                return@launch
+            }
+            val metadataEmpireId = when (active) {
+                is ActiveTable.Hosting -> hostEmpireId ?: return@launch
+                else -> state.playerEmpireId
+            }
+            val player = state.empires.firstOrNull { it.id == metadataEmpireId } ?: return@launch
             try {
                 val payload = withContext(Dispatchers.Default) { json.encodeToString(state) }
+                if (generation != mpManager.sessionGeneration) return@launch
                 dao.upsertSaveSlot(
                     SaveSlotEntity(
                         slotId = slotId,
@@ -1269,8 +1510,14 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun loadFromSlot(slotId: Int) {
         sound.playClick()
+        val generation = mpManager.sessionGeneration
+        if (mpManager.activeTable.value != null || !_board.value.canLoad) {
+            _statusBanner.value = "Close the online table before loading a campaign."
+            return
+        }
         viewModelScope.launch {
             val entity = dao.getSaveSlot(slotId)
+            if (generation != mpManager.sessionGeneration || mpManager.activeTable.value != null) return@launch
             if (entity == null) {
                 _statusBanner.value = "Save Slot $slotId is empty."
                 return@launch
@@ -1279,7 +1526,8 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 val loaded = withContext(Dispatchers.Default) {
                     json.decodeFromString<GameState>(entity.serializedState)
                 }
-                _gameState.value = loaded
+                if (generation != mpManager.sessionGeneration || mpManager.activeTable.value != null) return@launch
+                localState = loaded
                 _selectedSystemId.value = loaded.systems.firstOrNull()?.id
                 _statusBanner.value = "Loaded Turn ${loaded.turn} from Slot $slotId."
             } catch (_: Exception) {
@@ -1288,12 +1536,40 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun exportCampaignJson(): String = json.encodeToString(_gameState.value)
+    fun exportCampaignJson(onReady: (String) -> Unit) {
+        val source = _board.value.source
+        val generation = mpManager.sessionGeneration
+        val active = mpManager.activeTable.value
+        if (source == BoardSource.JOINED_ONLINE || active is ActiveTable.Joined || !_board.value.canExport) {
+            _statusBanner.value = "Online guests cannot export a seat view."
+            return
+        }
+        viewModelScope.launch {
+            val state = when (active) {
+                null -> _gameState.value
+                is ActiveTable.Hosting -> mpManager.snapshotForLocalSave()
+                is ActiveTable.Joined -> null
+            }
+            if (state == null || generation != mpManager.sessionGeneration) {
+                _statusBanner.value = "The authoritative campaign snapshot is unavailable."
+                return@launch
+            }
+            val payload = withContext(Dispatchers.Default) { json.encodeToString(state) }
+            if (generation != mpManager.sessionGeneration) return@launch
+            onReady(payload)
+        }
+    }
 
     fun importCampaignJson(raw: String): Boolean {
+        val generation = mpManager.sessionGeneration
+        if (mpManager.activeTable.value != null || !_board.value.canImport) {
+            _statusBanner.value = "Close the online table before importing a campaign."
+            return false
+        }
         return try {
             val loaded = json.decodeFromString<GameState>(raw.trim())
-            _gameState.value = loaded
+            if (generation != mpManager.sessionGeneration || mpManager.activeTable.value != null) return false
+            localState = loaded
             _selectedSystemId.value = loaded.systems.firstOrNull()?.id
             _statusBanner.value = "Imported cross-platform campaign (Turn ${loaded.turn})."
             true
@@ -1301,6 +1577,91 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             _statusBanner.value = "Invalid campaign JSON format."
             false
         }
+    }
+
+    private fun publishLocal(state: GameState) {
+        localState = state
+    }
+
+    private fun publishOnline(active: ActiveTable, position: TableScreen.Playing) {
+        if (mpManager.activeTable.value?.generation != active.generation || position.revision < onlineRevision) return
+        val source = if (active is ActiveTable.Hosting) BoardSource.HOSTED_ONLINE else BoardSource.JOINED_ONLINE
+        onlineRevision = position.revision
+        onlinePosition = OnlinePosition(active.generation, position)
+        val next = position.view.toUiGameBoard(position.revision, source, canMove = position.move != null)
+        _board.value = next
+        _gameState.value = next.gameState
+        val battle = position.view.decision as? MyDecision.Battle
+        if (battle != null && battle.mine.none { it.visible.id.value == _selectedCombatUnitId.value }) {
+            _selectedCombatUnitId.value = battle.mine.firstOrNull { !it.acted }?.visible?.id?.value
+                ?: battle.mine.firstOrNull()?.visible?.id?.value
+        }
+        if (_selectedSystemId.value == null || next.gameState.systems.none { it.id == _selectedSystemId.value }) {
+            _selectedSystemId.value = next.gameState.systems.firstOrNull()?.id
+        }
+    }
+
+    private fun submitTreaty(targetEmpireId: String, intent: TreatyIntent): Boolean = submitOnline {
+        Order.Contact(EmpireId(targetEmpireId), ForeignOp.Treaty(intent))
+    }
+
+    private fun submitOnline(build: (TableScreen.Playing) -> Order?): Boolean {
+        val active = mpManager.activeTable.value ?: return false
+        val captured = onlinePosition
+        if (_pendingOrder.value) {
+            _statusBanner.value = "Waiting for the previous order receipt."
+            return true
+        }
+        if (captured == null || captured.generation != active.generation ||
+            captured.position.revision != _board.value.revision || captured.position.move == null
+        ) {
+            _statusBanner.value = "Wait for a current decision owned by your seat."
+            return true
+        }
+        val order = try {
+            build(captured.position)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+        if (order == null) {
+            _statusBanner.value = "That action is unavailable in the current view."
+            return true
+        }
+        val move = requireNotNull(captured.position.move)
+        _pendingOrder.value = true
+        viewModelScope.launch {
+            val receipt = try {
+                withContext(Dispatchers.IO) { move.play(order) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (mpManager.activeTable.value?.generation != active.generation) return@launch
+            _pendingOrder.value = false
+            if (receipt == null) {
+                _statusBanner.value = "The table closed before the order receipt arrived."
+                return@launch
+            }
+            publishOnline(active, receipt.position)
+            when (val result = receipt.result) {
+                is MoveResult.Accepted -> {
+                    result.notice?.achievement?.let(::unlockAchievement)
+                    _statusBanner.value = result.notice?.text ?: "Order accepted."
+                }
+                is MoveResult.Rejected -> _statusBanner.value = "Order rejected: ${result.reason.name.lowercase()}."
+            }
+        }
+        return true
+    }
+
+    override fun onCleared() {
+        mpManager.close()
+        onlinePosition = null
+        _pendingOrder.value = false
+        _tableScreen.value = null
+        if (_board.value.source != BoardSource.LOCAL) publishLocal(GameState())
+        super.onCleared()
     }
 
     private fun unlockAchievement(id: String) {
@@ -1327,3 +1688,18 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         const val AUTOSAVE_SLOT = 0
     }
 }
+
+private fun localBoard(state: GameState, revision: Long = 0L): UiGameBoard = UiGameBoard(
+    revision = revision,
+    source = BoardSource.LOCAL,
+    canMove = true,
+    gameState = state,
+    observation = BoardObservation(
+        surveyedSystems = emptySet(),
+        liveSystems = emptySet(),
+        knownOwnership = emptyMap(),
+        currentBiomes = emptyMap(),
+        fleetCapabilities = emptyMap(),
+        sightings = emptyList()
+    )
+)

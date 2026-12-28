@@ -4,114 +4,159 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.util.Log
+import java.util.concurrent.atomic.AtomicLong
 
 object DirectNetAndroid {
-    /** mDNS service type used for direct 2-device sessions (no relay server). */
-    const val SERVICE_TYPE = "_orion4x._tcp."
+    const val SERVICE_TYPE = "_orion4x2._tcp."
     const val DEFAULT_ROOM_NAME = "Orion Direct"
+    const val MAX_DISCOVERED_HOSTS = 32
 }
 
-/**
- * Registers the hosting device on the local network so other commanders can
- * discover this room without typing an IP address.
- */
+/** Advertises only a cosmetic label and a concrete port after the table is listening. */
 class DirectGameAdvertiser(context: Context) {
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
+    private val generations = AtomicLong()
     private var registrationListener: NsdManager.RegistrationListener? = null
 
     fun register(port: Int, roomName: String) {
+        require(port in 1..65535)
         unregister()
+        val generation = generations.incrementAndGet()
         val sanitized = roomName.filter { it.isLetterOrDigit() || it == ' ' || it == '-' }
-            .trim()
-            .take(20)
-            .ifBlank { DirectNetAndroid.DEFAULT_ROOM_NAME }
-
+            .trim().take(20).ifBlank { DirectNetAndroid.DEFAULT_ROOM_NAME }
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(info: NsdServiceInfo) {
-                Log.i("OrionNSD", "Advertising room '${info.serviceName}' on port $port")
+                if (generations.get() == generation) Log.i("OrionNSD", "Direct table advertised")
             }
+
             override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
-                Log.w("OrionNSD", "Registration failed: $errorCode")
+                if (generations.get() == generation) Log.w("OrionNSD", "Registration failed: $errorCode")
             }
-            override fun onServiceUnregistered(info: NsdServiceInfo) {}
-            override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {}
+
+            override fun onServiceUnregistered(info: NsdServiceInfo) = Unit
+            override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) = Unit
         }
         registrationListener = listener
-
         val serviceInfo = NsdServiceInfo().apply {
             setServiceName(sanitized)
             setServiceType(DirectNetAndroid.SERVICE_TYPE)
             setPort(port)
         }
-        runCatching {
+        try {
             nsdManager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (_: SecurityException) {
+            registrationListener = null
+            Log.w("OrionNSD", "Advertising permission was denied")
         }
     }
 
     fun unregister() {
+        generations.incrementAndGet()
         registrationListener?.let { listener ->
-            runCatching { nsdManager.unregisterService(listener) }
+            try {
+                nsdManager.unregisterService(listener)
+            } catch (_: SecurityException) {
+                Log.w("OrionNSD", "Advertising cleanup was denied")
+            }
             registrationListener = null
         }
     }
 }
 
-/**
- * Scans the local network for directly-hosted Orion rooms. Found hosts are
- * forwarded via [onFound] (duplicates suppressed by service name).
- */
+/** Resolves bounded, unverified discovery hints. These callbacks never join a table. */
 class DirectGameDiscovery(context: Context) {
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
+    private val generations = AtomicLong()
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private val known = mutableSetOf<String>()
+    private val resolving = mutableSetOf<String>()
 
     fun start(onFound: (DiscoveredHost) -> Unit, onLost: (String) -> Unit) {
         stop()
-        synchronized(known) { known.clear() }
-
+        val generation = generations.incrementAndGet()
+        synchronized(known) {
+            known.clear()
+            resolving.clear()
+        }
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(serviceType: String) {
-                Log.i("OrionNSD", "Direct scan started")
+                if (generations.get() == generation) Log.i("OrionNSD", "Direct scan started")
             }
+
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                Log.w("OrionNSD", "Scan start failed: $errorCode")
-                discoveryListener = null
+                if (generations.get() == generation) Log.w("OrionNSD", "Scan start failed: $errorCode")
             }
+
             override fun onServiceFound(info: NsdServiceInfo) {
-                if (!info.serviceType.equals(DirectNetAndroid.SERVICE_TYPE, ignoreCase = true)) return
-                nsdManager.resolveService(info, object : NsdManager.ResolveListener {
-                    override fun onServiceResolved(resolved: NsdServiceInfo) {
-                        val ip = resolved.host?.hostAddress ?: return
-                        val host = DiscoveredHost(
-                            serviceName = resolved.serviceName ?: "Orion Room",
-                            hostIp = ip,
-                            port = resolved.port
-                        )
-                        val fresh = synchronized(known) { known.add(host.serviceName) }
-                        if (fresh) onFound(host)
-                    }
-                    override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
-                        Log.w("OrionNSD", "Resolve failed: $errorCode")
-                    }
-                })
+                if (generations.get() != generation ||
+                    !info.serviceType.equals(DirectNetAndroid.SERVICE_TYPE, ignoreCase = true)
+                ) return
+                val name = info.serviceName ?: return
+                val shouldResolve = synchronized(known) {
+                    if (name in known || name in resolving || resolving.size >= 8 ||
+                        known.size >= DirectNetAndroid.MAX_DISCOVERED_HOSTS
+                    ) false else resolving.add(name)
+                }
+                if (!shouldResolve) return
+                try {
+                    nsdManager.resolveService(info, object : NsdManager.ResolveListener {
+                        override fun onServiceResolved(resolved: NsdServiceInfo) {
+                            synchronized(known) { resolving.remove(name) }
+                            if (generations.get() != generation) return
+                            val ip = resolved.host?.takeUnless { it.isAnyLocalAddress || it.isMulticastAddress }?.hostAddress ?: return
+                            val port = resolved.port.takeIf { it in 1..65535 } ?: return
+                            val host = DiscoveredHost(resolved.serviceName ?: DirectNetAndroid.DEFAULT_ROOM_NAME, ip, port)
+                            val fresh = synchronized(known) {
+                                if (known.size >= DirectNetAndroid.MAX_DISCOVERED_HOSTS) false else known.add(name)
+                            }
+                            if (fresh && generations.get() == generation) onFound(host)
+                        }
+
+                        override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                            synchronized(known) { resolving.remove(name) }
+                            if (generations.get() == generation) Log.w("OrionNSD", "Resolve failed: $errorCode")
+                        }
+                    })
+                } catch (_: SecurityException) {
+                    synchronized(known) { resolving.remove(name) }
+                }
             }
+
             override fun onServiceLost(info: NsdServiceInfo) {
-                val removed = synchronized(known) { known.remove(info.serviceName) }
-                if (removed) onLost(info.serviceName ?: "Orion Room")
+                if (generations.get() != generation) return
+                val name = info.serviceName ?: return
+                val removed = synchronized(known) {
+                    resolving.remove(name)
+                    known.remove(name)
+                }
+                if (removed) onLost(name)
             }
-            override fun onDiscoveryStopped(serviceType: String) {}
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+
+            override fun onDiscoveryStopped(serviceType: String) = Unit
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
         }
         discoveryListener = listener
-        runCatching {
+        try {
             nsdManager.discoverServices(DirectNetAndroid.SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (_: SecurityException) {
+            discoveryListener = null
+            Log.w("OrionNSD", "Discovery permission was denied")
         }
     }
 
     fun stop() {
+        generations.incrementAndGet()
         discoveryListener?.let { listener ->
-            runCatching { nsdManager.stopServiceDiscovery(listener) }
+            try {
+                nsdManager.stopServiceDiscovery(listener)
+            } catch (_: SecurityException) {
+                Log.w("OrionNSD", "Discovery cleanup was denied")
+            }
             discoveryListener = null
+        }
+        synchronized(known) {
+            known.clear()
+            resolving.clear()
         }
     }
 }

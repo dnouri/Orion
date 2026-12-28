@@ -36,6 +36,7 @@ import com.stellarorion.strategy.data.GameData
 import com.stellarorion.strategy.domain.model.*
 import com.stellarorion.strategy.ui.components.AnimatedPlanetOrb
 import com.stellarorion.strategy.ui.LocalAppStrings
+import com.stellarorion.strategy.ui.LocalBoardInteraction
 import com.stellarorion.strategy.ui.theme.LocalHudAccent
 import com.stellarorion.strategy.ui.theme.MonoNumericStyle
 import com.stellarorion.strategy.ui.theme.OrionColors
@@ -202,6 +203,7 @@ private fun ColonyDetailHub(
 ) {
     val accent = LocalHudAccent.current
     val str = LocalAppStrings.current
+    val actionsEnabled = LocalBoardInteraction.current?.canOrder != false
     var buildCategoryTab by remember { mutableIntStateOf(0) } // 0 = Buildings, 1 = Hulls, 2 = Blueprints, 3 = Megastructures
     val bannerDrawable = when (planet.type) {
         PlanetType.VOLCANIC, PlanetType.BARREN, PlanetType.ARID -> R.drawable.planet_volcanic_surface
@@ -283,7 +285,11 @@ private fun ColonyDetailHub(
                         Text(str.workforceEcology, style = MaterialTheme.typography.labelMedium, color = accent)
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("Auto-Governor", fontSize = 12.sp, color = OrionColors.TextSecondary)
-                            Switch(checked = planet.autoGovernor, onCheckedChange = { onToggleAutoGovernor(planet.id) })
+                            Switch(
+                                checked = planet.autoGovernor,
+                                onCheckedChange = { onToggleAutoGovernor(planet.id) },
+                                enabled = actionsEnabled
+                            )
                         }
                     }
                     AllocationSliderRow("Agriculture / Habitation", planet.foodAlloc, OrionColors.EmeraldSuccess) { v ->
@@ -299,6 +305,7 @@ private fun ColonyDetailHub(
                     if (planet.type != PlanetType.GAIA && playerEmpire.researchedTechs.contains("planet_3")) {
                         OutlinedButton(
                             onClick = { onQueueTerraform(planet.id) },
+                            enabled = actionsEnabled,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                             border = BorderStroke(1.dp, OrionColors.EmeraldSuccess)
                         ) {
@@ -326,7 +333,7 @@ private fun ColonyDetailHub(
                             val rushCost = ((cur.cost - cur.progress).coerceAtLeast(1)) * 2
                             OutlinedButton(
                                 onClick = { onRushBuyBuild(planet.id) },
-                                enabled = playerEmpire.bc >= rushCost && cur.progress < cur.cost,
+                                enabled = actionsEnabled && playerEmpire.bc >= rushCost && cur.progress < cur.cost,
                                 modifier = Modifier.heightIn(min = 38.dp),
                                 contentPadding = PaddingValues(horizontal = 10.dp)
                             ) {
@@ -409,7 +416,7 @@ private fun ColonyDetailHub(
                             } else {
                                 Button(
                                     onClick = { onQueueBuilding(planet.id, building.id) },
-                                    enabled = techOk,
+                                    enabled = actionsEnabled && techOk,
                                     modifier = Modifier.heightIn(min = 48.dp)
                                 ) {
                                     Text(if (techOk) "Queue" else "Locked")
@@ -440,7 +447,7 @@ private fun ColonyDetailHub(
                             }
                             Button(
                                 onClick = { onQueueShip(planet.id, hull.id) },
-                                enabled = techOk,
+                                enabled = actionsEnabled && techOk,
                                 modifier = Modifier.heightIn(min = 48.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = OrionColors.AmberGold, contentColor = Color(0xFF1A1000))
                             ) {
@@ -467,7 +474,11 @@ private fun ColonyDetailHub(
                                     Text(bp.name, fontWeight = FontWeight.Bold, color = OrionColors.TextPrimary)
                                     Text("${bp.hull.name} • ATK ${bp.attack} / DEF ${bp.defense} / HP ${bp.hp} • ${bp.special.name}", style = MonoNumericStyle.copy(fontSize = 11.sp), color = accent)
                                 }
-                                Button(onClick = { onQueueCustomShip(planet.id, bp) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                                Button(
+                                    onClick = { onQueueCustomShip(planet.id, bp) },
+                                    enabled = actionsEnabled,
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
                                     Icon(Icons.Default.RocketLaunch, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text("Build")
@@ -508,7 +519,7 @@ private fun ColonyDetailHub(
                             }
                             Button(
                                 onClick = { onQueueMegastructure(planet.id, mType) },
-                                enabled = techOk && existingMega == null,
+                                enabled = actionsEnabled && techOk && existingMega == null,
                                 modifier = Modifier.heightIn(min = 48.dp)
                             ) {
                                 Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -525,14 +536,21 @@ private fun ColonyDetailHub(
 
 @Composable
 private fun AllocationSliderRow(label: String, value: Int, accent: Color, onChange: (Int) -> Unit) {
+    val interaction = LocalBoardInteraction.current
+    val online = interaction?.online == true
+    var input by remember(value, online) { mutableFloatStateOf(value.toFloat()) }
     Column {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(label, fontSize = 13.sp, color = OrionColors.TextPrimary)
-            Text("$value%", style = MonoNumericStyle, color = accent)
+            Text("${if (online) input.roundToInt() else value}%", style = MonoNumericStyle, color = accent)
         }
         Slider(
-            value = value.toFloat(),
-            onValueChange = { onChange(it.roundToInt()) },
+            value = if (online) input else value.toFloat(),
+            onValueChange = { updated ->
+                if (online) input = updated else onChange(updated.roundToInt())
+            },
+            onValueChangeFinished = { if (online) onChange(input.roundToInt()) },
+            enabled = interaction?.canOrder != false,
             valueRange = 0f..100f,
             colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent, inactiveTrackColor = OrionColors.SurfaceElevated)
         )

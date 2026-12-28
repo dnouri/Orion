@@ -1,307 +1,405 @@
 package com.stellarorion.strategy.network
 
+import android.content.Context
+import com.stellarorion.strategy.domain.model.GameSettings
 import com.stellarorion.strategy.domain.model.GameState
 import com.stellarorion.strategy.domain.model.RaceId
+import com.stellarorion.strategy.domain.view.GuestSeat
+import com.stellarorion.strategy.network.transport.CertificatePin
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
-import android.content.Context
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.PrintWriter
-import java.net.Inet4Address
-import java.net.NetworkInterface
-import java.net.ServerSocket
-import java.net.Socket
-import java.util.UUID
-import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.withContext
+import java.net.InetSocketAddress
+import java.util.concurrent.atomic.AtomicLong
 
 data class MultiplayerUiState(
     val isConnected: Boolean = false,
     val isHost: Boolean = false,
     val isRelay: Boolean = false,
-    val hostIp: String = "127.0.0.1",
-    val port: Int = 49490,
-    val roomCode: String = "",
+    val hostIp: String = "",
+    val port: Int = DirectNet.DEFAULT_SESSION_PORT,
     val roomName: String = "Sector Command Room",
-    val localPeerId: String = "local",
-    val lobbyPlayers: List<NetPlayerInfo> = emptyList(),
-    val chatMessages: List<String> = emptyList(),
-    /** Player currently allowed to commit the next turn (empty = free-for-all LAN). */
-    val turnLockPlayerId: String = "",
-    /** Direct 2-device mode: hosts found on the local network (NSD/mDNS). */
     val discoveredHosts: List<DiscoveredHost> = emptyList(),
     val isScanning: Boolean = false,
     val statusNote: String = "Offline / Solo or Hotseat"
 )
 
-class MultiplayerSyncManager(
-    context: Context,
-    private val onRemoteGameStateReceived: (GameState) -> Unit
-) {
+sealed interface ActiveTable {
+    val generation: Long
+    val table: PlayerTable
+
+    data class Hosting(
+        override val generation: Long,
+        val hosted: HostedTable,
+        val isRelay: Boolean
+    ) : ActiveTable {
+        override val table: PlayerTable get() = hosted
+    }
+
+    data class Joined(
+        override val generation: Long,
+        val joined: JoinedTable
+    ) : ActiveTable {
+        override val table: PlayerTable get() = joined
+    }
+}
+
+class MultiplayerSyncManager(context: Context) {
     private val appContext = context.applicationContext
-    private val directAdvertiser = DirectGameAdvertiser(context)
-    private val directDiscovery = DirectGameDiscovery(context)
+    private val directAdvertiser = DirectGameAdvertiser(appContext)
+    private val directDiscovery = DirectGameDiscovery(appContext)
     private val udpAdvertiser = UdpGameAdvertiser()
     private val udpScanner = UdpGameScanner()
     private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val json = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val generations = AtomicLong()
+    private var tableJob: Job? = null
+    private val invitationExpiryJobs = mutableMapOf<GuestSeat, Job>()
+
+    val sessionGeneration: Long get() = generations.get()
 
     private val _uiState = MutableStateFlow(MultiplayerUiState())
     val uiState: StateFlow<MultiplayerUiState> = _uiState.asStateFlow()
 
-    private var serverSocket: ServerSocket? = null
-    private var clientSocket: Socket? = null
-    private var clientWriter: PrintWriter? = null
+    private val _activeTable = MutableStateFlow<ActiveTable?>(null)
+    val activeTable: StateFlow<ActiveTable?> = _activeTable.asStateFlow()
 
-    private data class HostedClient(
-        val id: String,
-        val writer: PrintWriter,
-        var info: NetPlayerInfo
-    )
-    private val hostedClients = CopyOnWriteArrayList<HostedClient>()
+    private val _applications = MutableStateFlow<List<TableApplication>>(emptyList())
+    val applications: StateFlow<List<TableApplication>> = _applications.asStateFlow()
 
-    fun detectLocalIpAddress(): String {
-        return try {
-            NetworkInterface.getNetworkInterfaces().toList()
-                .flatMap { it.inetAddresses.toList() }
-                .firstOrNull { addr -> addr is Inet4Address && !addr.isLoopbackAddress }
-                ?.hostAddress ?: "127.0.0.1"
-        } catch (_: Exception) {
-            "127.0.0.1"
-        }
-    }
+    private val _chatMessages = MutableStateFlow<List<TableChat>>(emptyList())
+    val chatMessages: StateFlow<List<TableChat>> = _chatMessages.asStateFlow()
 
-    fun hostMatch(hostName: String, raceId: RaceId, port: Int = 49490) {
-        disconnect()
-        val hostId = "host_${UUID.randomUUID().toString().take(5)}"
-        val localIp = detectLocalIpAddress()
-        val hostInfo = NetPlayerInfo(hostId, hostName.ifBlank { "Host Commander" }, raceId, ready = true, platform = "Android")
+    private val _invitations = MutableStateFlow<Map<GuestSeat, String>>(emptyMap())
+    val invitations: StateFlow<Map<GuestSeat, String>> = _invitations.asStateFlow()
 
+    fun detectLocalIpAddress(): String = DirectNet.localIpv4()
+
+    fun hostDirect(
+        label: String,
+        playerName: String,
+        race: RaceId,
+        bindAddress: String,
+        advertisedAddress: String,
+        port: Int
+    ) {
+        val generation = beginOpening(label)
         scope.launch {
-            try {
-                val srv = ServerSocket(port)
-                serverSocket = srv
-                // Make the room discoverable: NSD (Android peers) + UDP broadcast (desktop peers).
-                directAdvertiser.register(port, hostInfo.name)
-                udpAdvertiser.start(hostInfo.name, port)
-                _uiState.value = MultiplayerUiState(
-                    isConnected = true,
-                    isHost = true,
-                    hostIp = localIp,
-                    port = port,
-                    localPeerId = hostId,
-                    turnLockPlayerId = hostId,
-                    lobbyPlayers = listOf(hostInfo),
-                    chatMessages = listOf("Hosting LAN/Direct room at $localIp:$port — visible to nearby devices"),
-                    statusNote = "Hosting at $localIp:$port"
-                )
-
-                while (!srv.isClosed) {
-                    val sock = srv.accept()
-                    val peerId = "peer_${UUID.randomUUID().toString().take(5)}"
-                    val writer = PrintWriter(sock.getOutputStream(), true)
-                    val peerEntry = HostedClient(peerId, writer, NetPlayerInfo(peerId, "Connecting..."))
-                    hostedClients.add(peerEntry)
-
-                    scope.launch {
-                        val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
+            var failureNote = "Unable to host the direct table"
+            val opened = openOwnedTable(
+                generation,
+                open = {
+                    Tables.host(
+                        HostRoute.Direct(
+                            bind = InetSocketAddress(bindAddress.trim(), port),
+                            advertised = InetSocketAddress(advertisedAddress.trim(), port)
+                        ),
+                        label.trim().ifBlank { "Orion Table" },
+                        PlayerProfile(playerName.trim().ifBlank { "Host Commander" }, race)
+                    )
+                },
+                transfer = { hosted ->
+                    val endpoint = hosted.localEndpoint
+                    if (endpoint.isUnresolved || endpoint.address.isAnyLocalAddress || endpoint.address.isMulticastAddress) {
+                        failureNote = "A concrete direct bind address is required"
+                        false
+                    } else {
+                        attach(ActiveTable.Hosting(generation, hosted, isRelay = false), label)
+                        _uiState.value = _uiState.value.copy(
+                            hostIp = endpoint.address.hostAddress ?: "",
+                            port = endpoint.port,
+                            statusNote = "Direct table open. Generate a private seat invitation."
+                        )
+                        directAdvertiser.register(endpoint.port, label)
                         try {
-                            while (true) {
-                                val line = reader.readLine() ?: break
-                                val env = runCatching { json.decodeFromString<NetEnvelope>(line) }.getOrNull() ?: continue
-                                handleServerEnvelope(peerEntry, env, hostInfo)
-                            }
-                        } catch (_: Exception) {
-                        } finally {
-                            hostedClients.remove(peerEntry)
-                            runCatching { sock.close() }
-                            broadcastLobbySnapshot(hostInfo)
+                            udpAdvertiser.start(label, endpoint.port)
+                        } catch (_: java.net.SocketException) {
+                            _uiState.value = _uiState.value.copy(statusNote = "Direct table open. UDP hints are unavailable.")
+                        } catch (_: SecurityException) {
+                            _uiState.value = _uiState.value.copy(statusNote = "Direct table open. UDP hints are unavailable.")
                         }
+                        true
                     }
                 }
-            } catch (ex: Exception) {
-                _uiState.value = _uiState.value.copy(
-                    isConnected = false,
-                    statusNote = "Host error: ${ex.message ?: "Port busy"}"
-                )
+            )
+            if (!opened && generation == generations.get() && _activeTable.value == null) {
+                _uiState.value = MultiplayerUiState(statusNote = failureNote)
             }
         }
     }
 
-    private fun handleServerEnvelope(peer: HostedClient, env: NetEnvelope, hostInfo: NetPlayerInfo) {
-        when (env.type) {
-            NetMsgType.HELLO -> {
-                val info = runCatching { json.decodeFromString<NetPlayerInfo>(env.payload) }.getOrNull()
-                if (info != null) {
-                    peer.info = info.copy(playerId = peer.id)
-                }
-                broadcastLobbySnapshot(hostInfo)
-            }
-            NetMsgType.CHAT -> {
-                val line = "${env.senderName}: ${env.payload}"
-                appendChat(line)
-                broadcastToHostedClients(env.copy(senderId = peer.id))
-            }
-            NetMsgType.TURN_COMMIT, NetMsgType.STATE_SYNC -> {
-                val st = verifiedState(env)
-                if (st == null) {
-                    appendChat("⚠ Checksum mismatch — rejected state from ${env.senderName}")
-                } else {
-                    if (env.activePlayerId.isNotBlank()) {
-                        _uiState.value = _uiState.value.copy(turnLockPlayerId = env.activePlayerId)
-                    }
-                    onRemoteGameStateReceived(st)
-                    broadcastToHostedClients(env, excludeId = peer.id)
-                }
-            }
-            else -> {}
+    fun hostRelay(
+        label: String,
+        playerName: String,
+        race: RaceId,
+        relayAddress: String,
+        port: Int,
+        certificatePin: String,
+        creatorCredentialHex: String
+    ) {
+        val creatorCredential = try {
+            creatorCredentialFromHex(creatorCredentialHex)
+        } catch (_: IllegalArgumentException) {
+            _uiState.value = _uiState.value.copy(statusNote = "Enter the host creator credential as 64 hexadecimal characters")
+            return
         }
-    }
-
-    private fun broadcastLobbySnapshot(hostInfo: NetPlayerInfo) {
-        val players = listOf(hostInfo) + hostedClients.map { it.info }
-        val snap = NetLobbySnapshot(
-            roomName = _uiState.value.roomName,
-            players = players,
-            hostIp = _uiState.value.hostIp,
-            port = _uiState.value.port
-        )
-        _uiState.value = _uiState.value.copy(lobbyPlayers = players)
-        broadcastToHostedClients(NetEnvelope(NetMsgType.LOBBY_STATE, payload = json.encodeToString(snap)))
-    }
-
-    private fun broadcastToHostedClients(env: NetEnvelope, excludeId: String? = null) {
-        val raw = json.encodeToString(env)
-        hostedClients.forEach { client ->
-            if (client.id != excludeId) {
-                runCatching {
-                    synchronized(client.writer) {
-                        client.writer.println(raw)
-                        client.writer.flush()
-                    }
-                }
-            }
-        }
-    }
-
-    fun joinMatch(hostIp: String, port: Int, playerName: String, raceId: RaceId) {
-        disconnect()
-        val peerId = "cli_${UUID.randomUUID().toString().take(5)}"
+        val generation = beginOpening(label)
         scope.launch {
-            try {
-                val sock = Socket(hostIp.trim(), port)
-                clientSocket = sock
-                val writer = PrintWriter(sock.getOutputStream(), true)
-                clientWriter = writer
-
-                val info = NetPlayerInfo(peerId, playerName.ifBlank { "Commander" }, raceId, ready = true, platform = "Android")
-                val hello = NetEnvelope(NetMsgType.HELLO, senderId = peerId, senderName = info.name, payload = json.encodeToString(info))
-                writer.println(json.encodeToString(hello))
-                writer.flush()
-
-                _uiState.value = MultiplayerUiState(
-                    isConnected = true,
-                    isHost = false,
-                    hostIp = hostIp,
-                    port = port,
-                    localPeerId = peerId,
-                    lobbyPlayers = listOf(info),
-                    chatMessages = listOf("Connected to $hostIp:$port"),
-                    statusNote = "Connected to $hostIp:$port"
-                )
-
-                val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
-                while (!sock.isClosed) {
-                    val line = reader.readLine() ?: break
-                    val env = runCatching { json.decodeFromString<NetEnvelope>(line) }.getOrNull() ?: continue
-                    when (env.type) {
-                        NetMsgType.LOBBY_STATE -> {
-                            val snap = runCatching { json.decodeFromString<NetLobbySnapshot>(env.payload) }.getOrNull()
-                            if (snap != null) {
-                                _uiState.value = _uiState.value.copy(lobbyPlayers = snap.players)
-                            }
-                        }
-                        NetMsgType.CHAT -> appendChat("${env.senderName}: ${env.payload}")
-                        NetMsgType.ERROR -> appendChat("⚠ ${env.payload}")
-                        NetMsgType.START_CAMPAIGN, NetMsgType.STATE_SYNC, NetMsgType.TURN_COMMIT -> {
-                            val st = verifiedState(env)
-                            if (st == null) {
-                                appendChat("⚠ Checksum mismatch — rejected state from ${env.senderName}")
-                            } else {
-                                if (env.activePlayerId.isNotBlank()) {
-                                    _uiState.value = _uiState.value.copy(turnLockPlayerId = env.activePlayerId)
-                                }
-                                onRemoteGameStateReceived(applyGuestSeat(st))
-                            }
-                        }
-                        else -> {}
-                    }
+            val opened = openOwnedTable(
+                generation,
+                open = {
+                    Tables.host(
+                        HostRoute.Relayed(
+                            InetSocketAddress(relayAddress.trim(), port),
+                            CertificatePin.parse(certificatePin.trim()),
+                            creatorCredential
+                        ),
+                        label.trim().ifBlank { "Orion Table" },
+                        PlayerProfile(playerName.trim().ifBlank { "Host Commander" }, race)
+                    )
+                },
+                transfer = { hosted ->
+                    attach(ActiveTable.Hosting(generation, hosted, isRelay = true), label)
+                    _uiState.value = _uiState.value.copy(
+                        hostIp = hosted.localEndpoint.address.hostAddress ?: "",
+                        port = hosted.localEndpoint.port,
+                        statusNote = "Relay table open. The trusted relay can read or alter routed game traffic."
+                    )
+                    true
                 }
-            } catch (ex: Exception) {
-                _uiState.value = _uiState.value.copy(
-                    isConnected = false,
-                    statusNote = "Join failed: ${ex.message ?: "Host unreachable"}"
-                )
+            )
+            if (!opened && generation == generations.get() && _activeTable.value == null) {
+                _uiState.value = MultiplayerUiState(statusNote = "Unable to open the trusted relay table")
             }
         }
     }
 
-    /** Start scanning the local network: UDP broadcast (all platforms) + NSD (Android). */
+    fun joinWithInvitation(privateInvitation: String, playerName: String, race: RaceId) {
+        val generation = beginOpening("Private invitation")
+        scope.launch {
+            val opened = openOwnedTable(
+                generation,
+                open = {
+                    Tables.join(
+                        Invitation.fromPrivateText(privateInvitation.trim()),
+                        PlayerProfile(playerName.trim().ifBlank { "Commander" }, race)
+                    )
+                },
+                transfer = { joined ->
+                    attach(ActiveTable.Joined(generation, joined), "Private invitation")
+                    _uiState.value = _uiState.value.copy(
+                        isHost = false,
+                        statusNote = "Connected. Wait for the host to admit this seat."
+                    )
+                    true
+                }
+            )
+            if (!opened && generation == generations.get() && _activeTable.value == null) {
+                _uiState.value = MultiplayerUiState(statusNote = "The private invitation was rejected or has expired")
+            }
+        }
+    }
+
+    private suspend fun <T : PlayerTable> openOwnedTable(
+        generation: Long,
+        open: suspend () -> T,
+        transfer: (T) -> Boolean
+    ): Boolean {
+        var unowned: T? = null
+        return try {
+            withContext(Dispatchers.IO) {
+                val opened = open()
+                withContext(NonCancellable) { unowned = opened }
+            }
+            val opened = unowned ?: return false
+            withContext(NonCancellable) {
+                generation == generations.get() && transfer(opened).also { transferred ->
+                    if (transferred) unowned = null
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        } finally {
+            val stale = unowned
+            unowned = null
+            if (stale != null) withContext(NonCancellable) { stale.close() }
+        }
+    }
+
+    private fun beginOpening(label: String): Long {
+        disconnect()
+        val generation = generations.incrementAndGet()
+        _uiState.value = MultiplayerUiState(roomName = label, statusNote = "Opening table...")
+        return generation
+    }
+
+    private fun attach(active: ActiveTable, label: String) {
+        _activeTable.value = active
+        _uiState.value = _uiState.value.copy(
+            isConnected = true,
+            isHost = active is ActiveTable.Hosting,
+            isRelay = (active as? ActiveTable.Hosting)?.isRelay == true,
+            roomName = label
+        )
+        tableJob = scope.launch {
+            var enteredPlaying = false
+            launch {
+                active.table.chat.collect { messages ->
+                    if (active.generation == generations.get()) _chatMessages.value = messages
+                }
+            }
+            launch {
+                active.table.screen.collect { screen ->
+                    if (active.generation != generations.get()) return@collect
+                    when (screen) {
+                        is TableScreen.Playing -> if (!enteredPlaying) {
+                            clearInvitations()
+                            enteredPlaying = true
+                        }
+                        TableScreen.Closed -> disconnect()
+                        else -> Unit
+                    }
+                }
+            }
+            if (active is ActiveTable.Hosting) {
+                launch {
+                    active.hosted.applications.collect { pending ->
+                        if (active.generation == generations.get()) _applications.value = pending
+                    }
+                }
+            }
+        }
+    }
+
+    fun createInvitation(seat: GuestSeat) {
+        val active = _activeTable.value as? ActiveTable.Hosting ?: return
+        scope.launch {
+            val invitation = attempt { active.hosted.invite(seat) }
+            if (active.generation != generations.get()) return@launch
+            if (invitation == null) {
+                _uiState.value = _uiState.value.copy(statusNote = "Seat ${seat.name} is not available")
+            } else {
+                val text = invitation.forSharing()
+                invitationExpiryJobs[seat]?.cancel()
+                _invitations.value = _invitations.value + (seat to text)
+                invitationExpiryJobs[seat] = scope.launch {
+                    delay((invitation.expiresAtMillis - System.currentTimeMillis()).coerceAtLeast(0))
+                    if (active.generation == generations.get()) {
+                        _invitations.value = _invitations.value - seat
+                    }
+                    invitationExpiryJobs.remove(seat)
+                }
+                _uiState.value = _uiState.value.copy(statusNote = "Private invitation created for seat ${seat.name}")
+            }
+        }
+    }
+
+    fun decide(application: TableApplication, decision: Decision) {
+        val active = _activeTable.value as? ActiveTable.Hosting ?: return
+        scope.launch {
+            val decided = attempt { active.hosted.decide(application, decision) } == true
+            if (active.generation == generations.get() && !decided) {
+                _uiState.value = _uiState.value.copy(statusNote = "The pending application is no longer valid")
+            }
+        }
+    }
+
+    suspend fun startHosted(race: RaceId, settings: GameSettings): Boolean {
+        val active = _activeTable.value as? ActiveTable.Hosting ?: return false
+        val started = attempt { active.hosted.start(race, settings) } == true
+        return started && active.generation == generations.get()
+    }
+
+    suspend fun snapshotForLocalSave(): GameState? {
+        val active = _activeTable.value as? ActiveTable.Hosting ?: return null
+        val snapshot = attempt { active.hosted.snapshotForLocalSave() }
+        return snapshot.takeIf { active.generation == generations.get() }
+    }
+
+    fun sendChat(message: String) {
+        val active = _activeTable.value ?: return
+        if (message.isBlank()) return
+        scope.launch {
+            val sent = attempt { active.table.sendChat(message.trim()) } == true
+            if (active.generation == generations.get() && !sent) {
+                _uiState.value = _uiState.value.copy(statusNote = "Chat message was not accepted")
+            }
+        }
+    }
+
     fun startDirectScan() {
-        if (_uiState.value.isConnected || _uiState.value.isScanning) return
+        if (_activeTable.value != null || _uiState.value.isScanning) return
         _uiState.value = _uiState.value.copy(isScanning = true, discoveredHosts = emptyList())
         acquireMulticastLock()
-        // Cross-platform channel (Linux / Windows hosts advertise via UDP).
-        udpScanner.start(
-            onFound = { host -> addDiscoveredHost(host) },
-            onLost = { host -> removeDiscoveredHost(host) }
-        )
-        // Android-native channel (mDNS).
+        val udpStarted = try {
+            udpScanner.start(
+                onFound = { host -> addDiscoveredHost(host) },
+                onLost = { host -> removeDiscoveredHost(host) }
+            )
+            true
+        } catch (_: java.net.SocketException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+        if (!udpStarted) {
+            stopDirectScan()
+            _uiState.value = _uiState.value.copy(statusNote = "UDP discovery is unavailable on this network")
+            return
+        }
         directDiscovery.start(
             onFound = { host -> addDiscoveredHost(host) },
             onLost = { name ->
-                val current = _uiState.value
-                _uiState.value = current.copy(
-                    discoveredHosts = current.discoveredHosts.filterNot { it.serviceName == name }
-                )
+                _uiState.update { current ->
+                    current.copy(discoveredHosts = current.discoveredHosts.filterNot { it.serviceName == name })
+                }
             }
         )
     }
 
     private fun addDiscoveredHost(host: DiscoveredHost) {
-        val current = _uiState.value
-        _uiState.value = current.copy(
-            discoveredHosts = (current.discoveredHosts + host)
+        _uiState.update { current ->
+            if (!current.isScanning || _activeTable.value != null) return@update current
+            val updated = (current.discoveredHosts + host)
                 .distinctBy { "${it.hostIp}:${it.port}" }
-        )
+                .take(DirectNetAndroid.MAX_DISCOVERED_HOSTS)
+            current.copy(discoveredHosts = updated)
+        }
     }
 
     private fun removeDiscoveredHost(host: DiscoveredHost) {
-        val current = _uiState.value
-        _uiState.value = current.copy(
-            discoveredHosts = current.discoveredHosts.filterNot { "${it.hostIp}:${it.port}" == "${host.hostIp}:${host.port}" }
-        )
+        _uiState.update { current ->
+            current.copy(
+                discoveredHosts = current.discoveredHosts.filterNot {
+                    it.hostIp == host.hostIp && it.port == host.port
+                }
+            )
+        }
     }
 
     private fun acquireMulticastLock() {
         if (multicastLock?.isHeld == true) return
-        runCatching {
+        try {
             val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
-            multicastLock = wifi?.createMulticastLock("orion4x-scan")?.apply {
+            multicastLock = wifi?.createMulticastLock("orion4x2-scan")?.apply {
                 setReferenceCounted(false)
                 acquire()
             }
+        } catch (_: SecurityException) {
+            multicastLock = null
         }
     }
 
@@ -317,176 +415,54 @@ class MultiplayerSyncManager(
         _uiState.value = _uiState.value.copy(isScanning = false)
     }
 
-    /** Join a directly-hosted room discovered via NSD (no IP entry, no relay). */
-    fun joinDiscovered(host: DiscoveredHost, playerName: String, raceId: RaceId) {
-        stopDirectScan()
-        joinMatch(host.hostIp, host.port, playerName, raceId)
-    }
-
-    /** Join a room on the dedicated relay server ([OrionRelayServer]). The first
-     * commander to use a room code becomes its host; state envelopes are routed
-     * to room members only, with turn-token enforcement on the relay.
-     */
-    fun joinRelay(serverIp: String, port: Int, roomCode: String, playerName: String, raceId: RaceId) {
-        disconnect()
-        val peerId = "cli_${UUID.randomUUID().toString().take(5)}"
-        val code = roomCode.trim().uppercase().ifBlank { "LOBBY" }
-        scope.launch {
-            try {
-                val sock = Socket(serverIp.trim(), port)
-                clientSocket = sock
-                val writer = PrintWriter(sock.getOutputStream(), true)
-                clientWriter = writer
-
-                val info = NetPlayerInfo(peerId, playerName.ifBlank { "Commander" }, raceId, ready = true, platform = "Android")
-                val join = NetEnvelope(
-                    NetMsgType.RELAY_JOIN,
-                    senderId = peerId,
-                    senderName = info.name,
-                    payload = json.encodeToString(NetRoomJoin(roomCode = code, player = info))
-                )
-                writer.println(json.encodeToString(join))
-                writer.flush()
-
-                _uiState.value = MultiplayerUiState(
-                    isConnected = true,
-                    isHost = false,
-                    isRelay = true,
-                    hostIp = serverIp,
-                    port = port,
-                    roomCode = code,
-                    localPeerId = peerId,
-                    lobbyPlayers = listOf(info),
-                    chatMessages = listOf("Joined relay room '$code' at $serverIp:$port"),
-                    statusNote = "Relay room '$code' @ $serverIp:$port"
-                )
-
-                val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
-                while (!sock.isClosed) {
-                    val line = reader.readLine() ?: break
-                    val env = runCatching { json.decodeFromString<NetEnvelope>(line) }.getOrNull() ?: continue
-                    when (env.type) {
-                        NetMsgType.LOBBY_STATE -> {
-                            val snap = runCatching { json.decodeFromString<NetLobbySnapshot>(env.payload) }.getOrNull()
-                            if (snap != null) {
-                                _uiState.value = _uiState.value.copy(
-                                    lobbyPlayers = snap.players,
-                                    turnLockPlayerId = env.activePlayerId
-                                )
-                            }
-                        }
-                        NetMsgType.CHAT -> appendChat("${env.senderName}: ${env.payload}")
-                        NetMsgType.ERROR -> appendChat("⚠ Relay: ${env.payload}")
-                        NetMsgType.START_CAMPAIGN, NetMsgType.STATE_SYNC, NetMsgType.TURN_COMMIT -> {
-                            val st = verifiedState(env)
-                            if (st == null) {
-                                appendChat("⚠ Checksum mismatch — rejected state from ${env.senderName}")
-                            } else {
-                                if (env.activePlayerId.isNotBlank()) {
-                                    _uiState.value = _uiState.value.copy(turnLockPlayerId = env.activePlayerId)
-                                }
-                                onRemoteGameStateReceived(applyGuestSeat(st))
-                            }
-                        }
-                        else -> {}
-                    }
-                }
-            } catch (ex: Exception) {
-                _uiState.value = _uiState.value.copy(
-                    isConnected = false,
-                    statusNote = "Relay join failed: ${ex.message ?: "Server unreachable"}"
-                )
-            }
-        }
-    }
-
-    /**
-     * Network hotseat seat assignment: the first network guest takes the second
-     * human empire, so both commanders control their own empire while sharing
-     * one deterministic GameState. Hosts apply states unchanged.
-     */
-    private fun applyGuestSeat(st: GameState): GameState {
-        if (_uiState.value.isHost || !_uiState.value.isConnected) return st
-        val humans = st.empires.filter { it.isPlayer }
-        if (humans.size < 2) return st
-        val mine = humans[1]
-        return if (mine.id == st.playerEmpireId) st else st.copy(playerEmpireId = mine.id)
-    }
-
-    /** Decode a GameState payload, rejecting envelopes whose checksum does not match. */
-    private fun verifiedState(env: NetEnvelope): GameState? {
-        if (env.checksum.isNotBlank() && NetChecksum.of(env.payload) != env.checksum) return null
-        return runCatching { json.decodeFromString<GameState>(env.payload) }.getOrNull()
-    }
-
-    private fun nextTokenHolder(currentId: String): String {
-        val players = _uiState.value.lobbyPlayers
-        if (players.isEmpty()) return currentId
-        val idx = players.indexOfFirst { it.playerId == currentId }
-        return players[(idx + 1).mod(players.size)].playerId
-    }
-
-    fun sendChat(senderName: String, message: String) {
-        if (message.isBlank() || !_uiState.value.isConnected) return
-        val env = NetEnvelope(NetMsgType.CHAT, senderId = _uiState.value.localPeerId, senderName = senderName, payload = message.trim())
-        appendChat("$senderName: ${message.trim()}")
-        sendEnvelope(env)
-    }
-
-    fun broadcastCampaignState(state: GameState, isStart: Boolean = false) {
-        if (!_uiState.value.isConnected) return
-        val lock = _uiState.value.turnLockPlayerId
-        val mayCommit = _uiState.value.isHost || lock.isBlank() || lock == _uiState.value.localPeerId
-        if (!mayCommit) {
-            val holder = _uiState.value.lobbyPlayers.firstOrNull { it.playerId == lock }?.name ?: lock
-            appendChat("⚠ Turn token held by $holder — wait for your round")
-            return
-        }
-        val payload = json.encodeToString(state)
-        val env = NetEnvelope(
-            type = if (isStart) NetMsgType.START_CAMPAIGN else NetMsgType.STATE_SYNC,
-            senderId = _uiState.value.localPeerId,
-            turn = state.turn,
-            activePlayerId = nextTokenHolder(_uiState.value.localPeerId),
-            payload = payload,
-            checksum = NetChecksum.of(payload)
-        )
-        _uiState.value = _uiState.value.copy(turnLockPlayerId = env.activePlayerId)
-        sendEnvelope(env)
-    }
-
-    private fun sendEnvelope(env: NetEnvelope) {
-        scope.launch {
-            if (_uiState.value.isHost) {
-                broadcastToHostedClients(env)
-            } else {
-                clientWriter?.let { w ->
-                    runCatching {
-                        synchronized(w) {
-                            w.println(json.encodeToString(env))
-                            w.flush()
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun appendChat(msg: String) {
-        val current = _uiState.value.chatMessages
-        _uiState.value = _uiState.value.copy(chatMessages = (current + msg).takeLast(40))
+    private fun clearInvitations() {
+        invitationExpiryJobs.values.forEach { it.cancel() }
+        invitationExpiryJobs.clear()
+        _invitations.value = emptyMap()
     }
 
     fun disconnect() {
+        generations.incrementAndGet()
         stopDirectScan()
         directAdvertiser.unregister()
         udpAdvertiser.stop()
-        hostedClients.clear()
-        runCatching { serverSocket?.close() }
-        runCatching { clientSocket?.close() }
-        serverSocket = null
-        clientSocket = null
-        clientWriter = null
+        tableJob?.cancel()
+        tableJob = null
+        _activeTable.value?.table?.close()
+        _activeTable.value = null
+        _applications.value = emptyList()
+        _chatMessages.value = emptyList()
+        clearInvitations()
         _uiState.value = MultiplayerUiState()
     }
+
+    fun close() {
+        disconnect()
+        scope.cancel()
+    }
+}
+
+private suspend fun <T> attempt(block: suspend () -> T): T? = try {
+    block()
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (_: Exception) {
+    null
+}
+
+private fun creatorCredentialFromHex(hex: String): ByteArray {
+    val clean = hex.trim()
+    require(clean.length == 64) { "Expected a 32-byte creator credential" }
+    return ByteArray(32) { index ->
+        val high = clean[index * 2].hexDigit()
+        val low = clean[index * 2 + 1].hexDigit()
+        ((high shl 4) or low).toByte()
+    }
+}
+
+private fun Char.hexDigit(): Int = when (this) {
+    in '0'..'9' -> this - '0'
+    in 'a'..'f' -> this - 'a' + 10
+    in 'A'..'F' -> this - 'A' + 10
+    else -> throw IllegalArgumentException("Invalid creator credential")
 }
