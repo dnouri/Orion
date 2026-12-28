@@ -10,7 +10,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -19,9 +18,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
-import java.util.concurrent.atomic.AtomicLong
 
 data class MultiplayerUiState(
     val isConnected: Boolean = false,
@@ -63,11 +60,20 @@ class MultiplayerSyncManager(context: Context) {
     private val udpScanner = UdpGameScanner()
     private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val generations = AtomicLong()
+    private val lifecycle = MultiplayerLifecycleController()
     private var tableJob: Job? = null
     private val invitationExpiryJobs = mutableMapOf<GuestSeat, Job>()
 
-    val sessionGeneration: Long get() = generations.get()
+    val sessionGeneration: Long get() = lifecycle.generation
+    val lifecycleState: StateFlow<MultiplayerLifecycle> = lifecycle.state
+
+    fun localCampaignGeneration(): Long? = lifecycle.localGeneration()
+
+    fun isLocalCampaignOperationCurrent(generation: Long): Boolean =
+        lifecycle.isLocalGenerationCurrent(generation)
+
+    fun runLocalCampaign(generation: Long, block: () -> Unit): Boolean =
+        lifecycle.runLocal(generation, block)
 
     private val _uiState = MutableStateFlow(MultiplayerUiState())
     val uiState: StateFlow<MultiplayerUiState> = _uiState.asStateFlow()
@@ -94,11 +100,12 @@ class MultiplayerSyncManager(context: Context) {
         advertisedAddress: String,
         port: Int
     ) {
-        val generation = beginOpening(label)
+        val opening = beginOpening(label)
+        val generation = opening.generation
         scope.launch {
             var failureNote = "Unable to host the direct table"
             val opened = openOwnedTable(
-                generation,
+                opening,
                 open = {
                     Tables.host(
                         HostRoute.Direct(
@@ -114,8 +121,7 @@ class MultiplayerSyncManager(context: Context) {
                     if (endpoint.isUnresolved || endpoint.address.isAnyLocalAddress || endpoint.address.isMulticastAddress) {
                         failureNote = "A concrete direct bind address is required"
                         false
-                    } else {
-                        attach(ActiveTable.Hosting(generation, hosted, isRelay = false), label)
+                    } else if (attach(opening, ActiveTable.Hosting(generation, hosted, isRelay = false), label)) {
                         _uiState.value = _uiState.value.copy(
                             hostIp = endpoint.address.hostAddress ?: "",
                             port = endpoint.port,
@@ -130,10 +136,12 @@ class MultiplayerSyncManager(context: Context) {
                             _uiState.value = _uiState.value.copy(statusNote = "Direct table open. UDP hints are unavailable.")
                         }
                         true
+                    } else {
+                        false
                     }
                 }
             )
-            if (!opened && generation == generations.get() && _activeTable.value == null) {
+            if (!opened && lifecycle.releaseOpening(opening)) {
                 _uiState.value = MultiplayerUiState(statusNote = failureNote)
             }
         }
@@ -154,10 +162,11 @@ class MultiplayerSyncManager(context: Context) {
             _uiState.value = _uiState.value.copy(statusNote = "Enter the host creator credential as 64 hexadecimal characters")
             return
         }
-        val generation = beginOpening(label)
+        val opening = beginOpening(label)
+        val generation = opening.generation
         scope.launch {
             val opened = openOwnedTable(
-                generation,
+                opening,
                 open = {
                     Tables.host(
                         HostRoute.Relayed(
@@ -170,26 +179,30 @@ class MultiplayerSyncManager(context: Context) {
                     )
                 },
                 transfer = { hosted ->
-                    attach(ActiveTable.Hosting(generation, hosted, isRelay = true), label)
-                    _uiState.value = _uiState.value.copy(
-                        hostIp = hosted.localEndpoint.address.hostAddress ?: "",
-                        port = hosted.localEndpoint.port,
-                        statusNote = "Relay table open. The trusted relay can read or alter routed game traffic."
-                    )
-                    true
+                    if (attach(opening, ActiveTable.Hosting(generation, hosted, isRelay = true), label)) {
+                        _uiState.value = _uiState.value.copy(
+                            hostIp = hosted.localEndpoint.address.hostAddress ?: "",
+                            port = hosted.localEndpoint.port,
+                            statusNote = "Relay table open. The trusted relay can read or alter routed game traffic."
+                        )
+                        true
+                    } else {
+                        false
+                    }
                 }
             )
-            if (!opened && generation == generations.get() && _activeTable.value == null) {
+            if (!opened && lifecycle.releaseOpening(opening)) {
                 _uiState.value = MultiplayerUiState(statusNote = "Unable to open the trusted relay table")
             }
         }
     }
 
     fun joinWithInvitation(privateInvitation: String, playerName: String, race: RaceId) {
-        val generation = beginOpening("Private invitation")
+        val opening = beginOpening("Private invitation")
+        val generation = opening.generation
         scope.launch {
             val opened = openOwnedTable(
-                generation,
+                opening,
                 open = {
                     Tables.join(
                         Invitation.fromPrivateText(privateInvitation.trim()),
@@ -197,56 +210,38 @@ class MultiplayerSyncManager(context: Context) {
                     )
                 },
                 transfer = { joined ->
-                    attach(ActiveTable.Joined(generation, joined), "Private invitation")
-                    _uiState.value = _uiState.value.copy(
-                        isHost = false,
-                        statusNote = "Connected. Wait for the host to admit this seat."
-                    )
-                    true
+                    if (attach(opening, ActiveTable.Joined(generation, joined), "Private invitation")) {
+                        _uiState.value = _uiState.value.copy(
+                            isHost = false,
+                            statusNote = "Connected. Wait for the host to admit this seat."
+                        )
+                        true
+                    } else {
+                        false
+                    }
                 }
             )
-            if (!opened && generation == generations.get() && _activeTable.value == null) {
+            if (!opened && lifecycle.releaseOpening(opening)) {
                 _uiState.value = MultiplayerUiState(statusNote = "The private invitation was rejected or has expired")
             }
         }
     }
 
     private suspend fun <T : PlayerTable> openOwnedTable(
-        generation: Long,
+        opening: MultiplayerLifecycle.Opening,
         open: suspend () -> T,
         transfer: (T) -> Boolean
-    ): Boolean {
-        var unowned: T? = null
-        return try {
-            withContext(Dispatchers.IO) {
-                val opened = open()
-                withContext(NonCancellable) { unowned = opened }
-            }
-            val opened = unowned ?: return false
-            withContext(NonCancellable) {
-                generation == generations.get() && transfer(opened).also { transferred ->
-                    if (transferred) unowned = null
-                }
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            false
-        } finally {
-            val stale = unowned
-            unowned = null
-            if (stale != null) withContext(NonCancellable) { stale.close() }
-        }
-    }
+    ): Boolean = lifecycle.openOwned(opening, open, transfer) { it.close() }
 
-    private fun beginOpening(label: String): Long {
-        disconnect()
-        val generation = generations.incrementAndGet()
+    private fun beginOpening(label: String): MultiplayerLifecycle.Opening {
+        val opening = lifecycle.beginOpening()
+        closeActiveTable()
         _uiState.value = MultiplayerUiState(roomName = label, statusNote = "Opening table...")
-        return generation
+        return opening
     }
 
-    private fun attach(active: ActiveTable, label: String) {
+    private fun attach(opening: MultiplayerLifecycle.Opening, active: ActiveTable, label: String): Boolean {
+        if (!lifecycle.attach(opening)) return false
         _activeTable.value = active
         _uiState.value = _uiState.value.copy(
             isConnected = true,
@@ -258,12 +253,12 @@ class MultiplayerSyncManager(context: Context) {
             var enteredPlaying = false
             launch {
                 active.table.chat.collect { messages ->
-                    if (active.generation == generations.get()) _chatMessages.value = messages
+                    if (active.generation == sessionGeneration) _chatMessages.value = messages
                 }
             }
             launch {
                 active.table.screen.collect { screen ->
-                    if (active.generation != generations.get()) return@collect
+                    if (active.generation != sessionGeneration) return@collect
                     when (screen) {
                         is TableScreen.Playing -> if (!enteredPlaying) {
                             clearInvitations()
@@ -277,18 +272,19 @@ class MultiplayerSyncManager(context: Context) {
             if (active is ActiveTable.Hosting) {
                 launch {
                     active.hosted.applications.collect { pending ->
-                        if (active.generation == generations.get()) _applications.value = pending
+                        if (active.generation == sessionGeneration) _applications.value = pending
                     }
                 }
             }
         }
+        return true
     }
 
     fun createInvitation(seat: GuestSeat) {
         val active = _activeTable.value as? ActiveTable.Hosting ?: return
         scope.launch {
             val invitation = attempt { active.hosted.invite(seat) }
-            if (active.generation != generations.get()) return@launch
+            if (active.generation != sessionGeneration) return@launch
             if (invitation == null) {
                 _uiState.value = _uiState.value.copy(statusNote = "Seat ${seat.name} is not available")
             } else {
@@ -297,7 +293,7 @@ class MultiplayerSyncManager(context: Context) {
                 _invitations.value = _invitations.value + (seat to text)
                 invitationExpiryJobs[seat] = scope.launch {
                     delay((invitation.expiresAtMillis - System.currentTimeMillis()).coerceAtLeast(0))
-                    if (active.generation == generations.get()) {
+                    if (active.generation == sessionGeneration) {
                         _invitations.value = _invitations.value - seat
                     }
                     invitationExpiryJobs.remove(seat)
@@ -311,7 +307,7 @@ class MultiplayerSyncManager(context: Context) {
         val active = _activeTable.value as? ActiveTable.Hosting ?: return
         scope.launch {
             val decided = attempt { active.hosted.decide(application, decision) } == true
-            if (active.generation == generations.get() && !decided) {
+            if (active.generation == sessionGeneration && !decided) {
                 _uiState.value = _uiState.value.copy(statusNote = "The pending application is no longer valid")
             }
         }
@@ -320,13 +316,13 @@ class MultiplayerSyncManager(context: Context) {
     suspend fun startHosted(race: RaceId, settings: GameSettings): Boolean {
         val active = _activeTable.value as? ActiveTable.Hosting ?: return false
         val started = attempt { active.hosted.start(race, settings) } == true
-        return started && active.generation == generations.get()
+        return started && active.generation == sessionGeneration
     }
 
     suspend fun snapshotForLocalSave(): GameState? {
         val active = _activeTable.value as? ActiveTable.Hosting ?: return null
         val snapshot = attempt { active.hosted.snapshotForLocalSave() }
-        return snapshot.takeIf { active.generation == generations.get() }
+        return snapshot.takeIf { active.generation == sessionGeneration }
     }
 
     fun sendChat(message: String) {
@@ -334,7 +330,7 @@ class MultiplayerSyncManager(context: Context) {
         if (message.isBlank()) return
         scope.launch {
             val sent = attempt { active.table.sendChat(message.trim()) } == true
-            if (active.generation == generations.get() && !sent) {
+            if (active.generation == sessionGeneration && !sent) {
                 _uiState.value = _uiState.value.copy(statusNote = "Chat message was not accepted")
             }
         }
@@ -422,7 +418,12 @@ class MultiplayerSyncManager(context: Context) {
     }
 
     fun disconnect() {
-        generations.incrementAndGet()
+        lifecycle.close()
+        closeActiveTable()
+        _uiState.value = MultiplayerUiState()
+    }
+
+    private fun closeActiveTable() {
         stopDirectScan()
         directAdvertiser.unregister()
         udpAdvertiser.stop()
@@ -433,7 +434,6 @@ class MultiplayerSyncManager(context: Context) {
         _applications.value = emptyList()
         _chatMessages.value = emptyList()
         clearInvitations()
-        _uiState.value = MultiplayerUiState()
     }
 
     fun close() {

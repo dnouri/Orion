@@ -93,6 +93,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     private val mpManager = MultiplayerSyncManager(application)
     val multiplayerState: StateFlow<MultiplayerUiState> = mpManager.uiState
+    val multiplayerLifecycle: StateFlow<MultiplayerLifecycle> = mpManager.lifecycleState
     val multiplayerApplications: StateFlow<List<TableApplication>> = mpManager.applications
     val multiplayerChat: StateFlow<List<TableChat>> = mpManager.chatMessages
     val seatInvitations: StateFlow<Map<GuestSeat, String>> = mpManager.invitations
@@ -120,7 +121,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                     if (_board.value.source != BoardSource.LOCAL) publishLocal(GameState())
                     return@collectLatest
                 }
-                if (_board.value.source != BoardSource.LOCAL) publishLocal(GameState())
+                publishLocal(GameState())
                 active.table.screen.collect { screen ->
                     if (mpManager.activeTable.value?.generation != active.generation) return@collect
                     _tableScreen.value = screen
@@ -301,27 +302,37 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
-        val initial = GameEngine.createNewGame(raceId, settings)
-        publishLocal(initial)
-        _selectedSystemId.value = initial.systems.firstOrNull()?.id
-        _activeTab.value = AppTab.STARMAP
-        _showTurnSummary.value = false
+        val generation = mpManager.localCampaignGeneration()
+        if (generation == null) {
+            _statusBanner.value = "Wait for the online table attempt to finish before starting an offline campaign."
+            return
+        }
+        val started = mpManager.runLocalCampaign(generation) {
+            val initial = GameEngine.createNewGame(raceId, settings)
+            publishLocal(initial)
+            _selectedSystemId.value = initial.systems.firstOrNull()?.id
+            _activeTab.value = AppTab.STARMAP
+            _showTurnSummary.value = false
 
-        if (raceId == RaceId.CUSTOM) unlockAchievement("custom_empire")
-        if (settings.humanPlayerCount > 1) unlockAchievement("hotseat_launch")
+            if (raceId == RaceId.CUSTOM) unlockAchievement("custom_empire")
+            if (settings.humanPlayerCount > 1) unlockAchievement("hotseat_launch")
 
-        viewModelScope.launch {
-            dao.clearLogs()
-            val trait = GameData.resolveEffectiveRaceTrait(raceId, settings.customRace)
-            dao.insertLogs(
-                listOf(
-                    EventLogEntity(
-                        turn = 1,
-                        category = "SYSTEM",
-                        message = "Turn 1: ${trait.name} (${settings.galaxyShape.displayName}, ${settings.researchMode.displayName}) launched."
+            viewModelScope.launch {
+                dao.clearLogs()
+                val trait = GameData.resolveEffectiveRaceTrait(raceId, settings.customRace)
+                dao.insertLogs(
+                    listOf(
+                        EventLogEntity(
+                            turn = 1,
+                            category = "SYSTEM",
+                            message = "Turn 1: ${trait.name} (${settings.galaxyShape.displayName}, ${settings.researchMode.displayName}) launched."
+                        )
                     )
                 )
-            )
+            }
+        }
+        if (!started) {
+            _statusBanner.value = "Wait for the online table attempt to finish before starting an offline campaign."
         }
     }
 
@@ -1511,14 +1522,14 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     fun loadFromSlot(slotId: Int) {
         sound.playClick()
-        val generation = mpManager.sessionGeneration
-        if (mpManager.activeTable.value != null || !_board.value.canLoad) {
+        val generation = mpManager.localCampaignGeneration()
+        if (generation == null || !_board.value.canLoad) {
             _statusBanner.value = "Close the online table before loading a campaign."
             return
         }
         viewModelScope.launch {
             val entity = dao.getSaveSlot(slotId)
-            if (generation != mpManager.sessionGeneration || mpManager.activeTable.value != null) return@launch
+            if (!mpManager.isLocalCampaignOperationCurrent(generation)) return@launch
             if (entity == null) {
                 _statusBanner.value = "Save Slot $slotId is empty."
                 return@launch
@@ -1527,10 +1538,11 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
                 val loaded = withContext(Dispatchers.Default) {
                     json.decodeFromString<GameState>(entity.serializedState)
                 }
-                if (generation != mpManager.sessionGeneration || mpManager.activeTable.value != null) return@launch
-                localState = loaded
-                _selectedSystemId.value = loaded.systems.firstOrNull()?.id
-                _statusBanner.value = "Loaded Turn ${loaded.turn} from Slot $slotId."
+                mpManager.runLocalCampaign(generation) {
+                    localState = loaded
+                    _selectedSystemId.value = loaded.systems.firstOrNull()?.id
+                    _statusBanner.value = "Loaded Turn ${loaded.turn} from Slot $slotId."
+                }
             } catch (_: Exception) {
                 _statusBanner.value = "Save Slot $slotId data is corrupted."
             }
@@ -1562,18 +1574,18 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importCampaignJson(raw: String): Boolean {
-        val generation = mpManager.sessionGeneration
-        if (mpManager.activeTable.value != null || !_board.value.canImport) {
+        val generation = mpManager.localCampaignGeneration()
+        if (generation == null || !_board.value.canImport) {
             _statusBanner.value = "Close the online table before importing a campaign."
             return false
         }
         return try {
             val loaded = json.decodeFromString<GameState>(raw.trim())
-            if (generation != mpManager.sessionGeneration || mpManager.activeTable.value != null) return false
-            localState = loaded
-            _selectedSystemId.value = loaded.systems.firstOrNull()?.id
-            _statusBanner.value = "Imported cross-platform campaign (Turn ${loaded.turn})."
-            true
+            mpManager.runLocalCampaign(generation) {
+                localState = loaded
+                _selectedSystemId.value = loaded.systems.firstOrNull()?.id
+                _statusBanner.value = "Imported cross-platform campaign (Turn ${loaded.turn})."
+            }
         } catch (_: Exception) {
             _statusBanner.value = "Invalid campaign JSON format."
             false

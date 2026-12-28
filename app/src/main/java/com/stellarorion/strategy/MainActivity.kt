@@ -104,6 +104,7 @@ fun StellarOrionApp(vm: GameViewModel) {
     val mapOverlayMode by vm.mapOverlayMode.collectAsState()
     val showTurnSummary by vm.showTurnSummary.collectAsState()
     val mpState by vm.multiplayerState.collectAsState()
+    val mpLifecycle by vm.multiplayerLifecycle.collectAsState()
     val tableScreen by vm.tableScreen.collectAsState()
     val mpApplications by vm.multiplayerApplications.collectAsState()
     val mpChat by vm.multiplayerChat.collectAsState()
@@ -119,7 +120,7 @@ fun StellarOrionApp(vm: GameViewModel) {
     var showSettings by remember { mutableStateOf(false) }
     var showEndTurnConfirm by remember { mutableStateOf(false) }
 
-    val tableOpen = mpState.isConnected
+    val tableOpen = mpLifecycle !is MultiplayerLifecycle.Closed
     val canOrder = board.canMove && !pendingOrder
     val canEndTurn = canOrder && if (board.source == BoardSource.LOCAL) {
         gameState.status == GameStateStatus.PLAYING
