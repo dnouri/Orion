@@ -1,6 +1,5 @@
 package com.stellarorion.strategy.network
 
-import com.stellarorion.strategy.domain.order.Order
 import com.stellarorion.strategy.domain.view.Seat
 import com.stellarorion.strategy.network.relay.RelayClient
 import com.stellarorion.strategy.network.transport.Packet
@@ -283,7 +282,7 @@ internal class RelayClientLink(
     }
 }
 
-internal data class CachedSubmission(val seq: Long, val order: Order, val result: MoveResult)
+internal data class CachedSubmission(val request: GuestFrame.Submit, val result: MoveResult)
 
 internal class HostBinding(val seat: Seat) {
     var sessionGeneration = 0L

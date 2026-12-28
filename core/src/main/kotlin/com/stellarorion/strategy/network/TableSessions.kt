@@ -307,7 +307,7 @@ internal class HostSession internal constructor(
                 is GuestFrame.Present -> present(connection, frame)
                 is GuestFrame.Submit -> {
                     val binding = boundBinding(connection) ?: throw ProtocolException("Submission without admission")
-                    submit(binding, frame.seq, frame.basedOn, frame.order)
+                    submit(binding, frame)
                 }
                 is GuestFrame.Chat -> {
                     val bound = boundChair(connection) ?: throw ProtocolException("Chat without admission")
@@ -507,10 +507,11 @@ internal class HostSession internal constructor(
             val current = currentPosition(binding)
             return@call MoveReceipt(window.sequence, MoveResult.Rejected(current.revision, Reason.STALE), current)
         }
-        submit(binding, window.sequence, window.revision, first)
+        submit(binding, GuestFrame.Submit(window.sequence, window.revision, first))
     }
 
-    private suspend fun submit(binding: HostBinding, seq: Long, basedOn: Long, order: Order): MoveReceipt {
+    private suspend fun submit(binding: HostBinding, request: GuestFrame.Submit): MoveReceipt {
+        val (seq, basedOn, order) = request
         if (activeBinding(binding.seat) !== binding) throw CancellationException("Binding departed")
         if (!binding.commands.take()) {
             if (binding.seat != Seat.HOST) {
@@ -521,9 +522,9 @@ internal class HostSession internal constructor(
             return receipt(binding, seq, MoveResult.Rejected(current.revision, Reason.LIMIT), current)
         }
         binding.cache?.let { cached ->
-            if (cached.seq == seq) {
+            if (cached.request.seq == seq) {
                 val current = currentPosition(binding)
-                val result = if (cached.order == order) cached.result
+                val result = if (cached.request == request) cached.result
                 else MoveResult.Rejected(current.revision, Reason.STALE)
                 return receipt(binding, seq, result, current)
             }
@@ -532,7 +533,7 @@ internal class HostSession internal constructor(
             val current = currentPosition(binding)
             return receipt(binding, seq, MoveResult.Rejected(current.revision, Reason.BUSY), current)
         }
-        if (seq != binding.expectedSequence || basedOn <= 0) {
+        if (seq != binding.expectedSequence) {
             val current = currentPosition(binding)
             return receipt(binding, seq, MoveResult.Rejected(current.revision, Reason.STALE), current)
         }
@@ -553,7 +554,7 @@ internal class HostSession internal constructor(
         when (submitted) {
             is LedgerSubmitResult.Accepted -> {
                 val result = MoveResult.Accepted(submitted.revision, submitted.notice)
-                binding.cache = CachedSubmission(seq, order, result)
+                binding.cache = CachedSubmission(request, result)
                 publishViews(binding.seat, submitted.revision, submitted.views)
                 val current = position(binding, submitted.revision, submitted.views.getValue(binding.seat))
                 binding.cachedPosition = current
@@ -561,7 +562,7 @@ internal class HostSession internal constructor(
             }
             is LedgerSubmitResult.Rejected -> {
                 val result = MoveResult.Rejected(submitted.revision, submitted.reason)
-                binding.cache = CachedSubmission(seq, order, result)
+                binding.cache = CachedSubmission(request, result)
                 val current = currentPosition(binding)
                 return receipt(binding, seq, result, current)
             }
