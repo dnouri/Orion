@@ -3,12 +3,94 @@ package com.stellarorion.strategy.network
 import com.stellarorion.strategy.domain.model.*
 import com.stellarorion.strategy.domain.order.*
 import com.stellarorion.strategy.domain.view.Seat
+import com.stellarorion.strategy.domain.view.SeatProjector
 import com.stellarorion.strategy.domain.view.SeatView
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
+import java.security.SecureRandom
+import kotlin.math.atan2
+import kotlin.math.hypot
 
 class HostLedgerTest {
+
+    @Test
+    fun ringOpeningDoesNotEncodeEmpireOrderAndKeepsGeometryConsistent() {
+        val seats = mapOf(
+            Seat.HOST to RaceId.TERRAN,
+            Seat.TWO to RaceId.PSILON,
+            Seat.THREE to RaceId.DRACONIS
+        )
+        val world = HostLedger.createNetworkGame(
+            seats,
+            GameSettings(
+                galaxySize = GalaxySize.MEDIUM,
+                galaxyShape = GalaxyShape.RING,
+                aiCount = 3,
+                randomEventsEnabled = false,
+                enableCrisis = false
+            ),
+            random = SecureRandom.getInstance("SHA1PRNG").apply { setSeed("ring-chart".toByteArray()) }
+        )
+        val homes = world.empires.map { empire ->
+            val home = world.systems.single { system -> system.planets.any { it.owner == empire.id } }
+            Triple(empire.id, home, (atan2(home.y - 0.5f, home.x - 0.5f).toDouble() + 2 * Math.PI) % (2 * Math.PI))
+        }
+        val empireOrder = world.empires.map { it.id }
+        val clockwiseOrder = homes.sortedBy { it.third }.map { it.first }
+        assertNotEquals("Ring positions must not enumerate empires in generation order", empireOrder, clockwiseOrder)
+        assertNotEquals("Ring positions must not enumerate empires in reverse generation order", empireOrder, clockwiseOrder.reversed())
+
+        for (fleet in world.fleets) {
+            val origin = world.systems.single { it.id == fleet.originSystemId }
+            assertEquals("Fleet latitude must match its origin", origin.x, fleet.x)
+            assertEquals("Fleet longitude must match its origin", origin.y, fleet.y)
+        }
+        for (system in world.systems) {
+            for (empireId in system.exploredBy) {
+                val sensedByColony = world.systems.any { colony ->
+                    val owned = colony.planets.any { it.owner == empireId }
+                    if (!owned) false
+                    else {
+                        val range = if (colony.planets.any {
+                                it.owner == empireId && it.buildings.contains(BuildingType.DEEP_SPACE_SCANNER)
+                            }) 0.30f else 0.17f
+                        hypot(colony.x - system.x, colony.y - system.y) <= range
+                    }
+                }
+                assertTrue("$empireId surveyed ${system.id} without a colony in sensor range", sensedByColony)
+            }
+        }
+    }
+
+    @Test
+    fun crisisOpeningDoesNotMakePrivateSystemOrderThePublicChartOrder() {
+        val seats = mapOf(Seat.HOST to RaceId.TERRAN)
+        val mapping = HostLedger.defaultEmpireIds(seats.keys)
+        val opening = HostLedger.createNetworkGame(
+            seats,
+            GameSettings(
+                galaxySize = GalaxySize.SMALL,
+                galaxyShape = GalaxyShape.RING,
+                aiCount = 0,
+                randomEventsEnabled = false,
+                enableCrisis = true
+            ),
+            random = SecureRandom.getInstance("SHA1PRNG").apply { setSeed("crisis-chart".toByteArray()) }
+        )
+        val opened = com.stellarorion.strategy.domain.engine.GameEngine.processNextTurn(opening.copy(turn = 23)).nextState
+        val entry = opened.crisis.targetSystemId
+        assertNotNull(entry)
+        assertEquals(opened.systems.last().id, entry)
+
+        val view = SeatProjector.project(opened, Seat.HOST, mapping, emptyMap())
+        val reordered = opened.copy(systems = opened.systems.reversed())
+        val reorderedView = SeatProjector.project(reordered, Seat.HOST, mapping, emptyMap())
+        assertEquals("Private world order must not change the public chart", view.chart, reorderedView.chart)
+        assertTrue(view.public.crisisAnnounced)
+        assertTrue(view.sightings.none { it.owner.value == "emp_crisis" })
+        assertTrue(view.ownFleets.none { it.id.value.startsWith("fleet_crisis") })
+    }
 
     @Test
     fun createNetworkGameAssignsSeatIdsAnonymizesGraphAndPreservesReferences() = runBlocking {

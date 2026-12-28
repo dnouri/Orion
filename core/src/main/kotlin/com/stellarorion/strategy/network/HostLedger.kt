@@ -466,10 +466,13 @@ class HostLedger(
                 emp.id to biome
             }
 
-            val remappedSystems = raw.systems.map { sys ->
+            val publicCoordinates = raw.systems.map { it.x to it.y }.shuffled(random)
+            val remappedSystems = raw.systems.mapIndexed { systemIndex, sys ->
                 val newSysId = mapSys(sys.id)
                 sys.copy(
                     id = newSysId,
+                    x = publicCoordinates[systemIndex].first,
+                    y = publicCoordinates[systemIndex].second,
                     planets = sys.planets.map { p ->
                         val newOwner = p.owner?.let(::mapEmp)
                         val adjustedType = if (newOwner != null && p.owner in desiredRaceByOldEmpId) {
@@ -493,7 +496,7 @@ class HostLedger(
                     starbase = sys.starbase?.copy(systemId = newSysId),
                     megastructure = sys.megastructure?.copy(systemId = newSysId),
                     anomalyScannedBy = sys.anomalyScannedBy.map(::mapEmp),
-                    exploredBy = sys.exploredBy.map(::mapEmp),
+                    exploredBy = sys.planets.mapNotNull { p -> p.owner?.let(::mapEmp) }.distinct(),
                     wormholeTargetId = sys.wormholeTargetId?.let(::mapSys),
                     miningStationOwner = sys.miningStationOwner?.let(::mapEmp),
                     culturalInfluence = sys.culturalInfluence.mapKeys { mapEmp(it.key) },
@@ -501,14 +504,18 @@ class HostLedger(
                 )
             }
 
-            // Engine order identifies the empires' homeworlds.
-            val shuffledSystems = remappedSystems.shuffled(random)
+            val sensedSystems = GameEngine.revealAroundColonies(remappedSystems)
+            val shuffledSystems = sensedSystems.shuffled(random)
 
             val remappedFleets = raw.fleets.map { f ->
+                val originSystemId = mapSys(f.originSystemId)
+                val origin = remappedSystems.single { it.id == originSystemId }
                 f.copy(
                     id = mapFleet(f.id),
                     empireId = mapEmp(f.empireId),
-                    originSystemId = mapSys(f.originSystemId),
+                    x = origin.x,
+                    y = origin.y,
+                    originSystemId = originSystemId,
                     targetSystemId = f.targetSystemId?.let(::mapSys)
                 )
             }

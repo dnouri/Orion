@@ -68,7 +68,7 @@ object SeatProjector {
             .map { it.id }
             .toSet()
 
-        val chart = world.systems.map { Beacon(BeaconId(it.id), it.x, it.y) }
+        val chart = world.systems.map { Beacon(BeaconId(it.id), it.x, it.y) }.sortedBy { it.id.value }
         val surveyed = world.systems.filter { sys ->
             sys.id in observedSystemIds || empireId in sys.exploredBy || sys.planets.any { it.id in myKnownBiomes }
         }
