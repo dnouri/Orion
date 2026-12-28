@@ -234,6 +234,10 @@ object GameEngine {
         }
     }
 
+    /** Queued terraforming is checked again at completion because the biome may have changed. */
+    fun canTerraform(planet: Planet, empire: Empire): Boolean =
+        planet.type != PlanetType.GAIA && "planet_3" in empire.researchedTechs
+
     /** Alloys a queued hull costs when it leaves the yard; custom designs pay their hull's price. */
     private fun alloyCostOf(item: BuildQueueItem, empire: Empire): Int {
         val hull = hullOf(item.designId ?: item.itemId, empire)
@@ -770,14 +774,19 @@ object GameEngine {
                                     }
                                 }
                                 BuildItemType.TERRAFORM -> {
-                                    updatedType = when (planet.type) {
-                                        PlanetType.BARREN, PlanetType.VOLCANIC, PlanetType.ARID, PlanetType.TUNDRA -> PlanetType.TERRAN
-                                        PlanetType.TERRAN, PlanetType.OCEAN -> PlanetType.GAIA
-                                        PlanetType.GAIA -> PlanetType.GAIA
+                                    if (canTerraform(planet, emp)) {
+                                        updatedType = when (planet.type) {
+                                            PlanetType.BARREN, PlanetType.VOLCANIC, PlanetType.ARID, PlanetType.TUNDRA -> PlanetType.TERRAN
+                                            PlanetType.TERRAN, PlanetType.OCEAN -> PlanetType.GAIA
+                                            PlanetType.GAIA -> PlanetType.GAIA
+                                        }
+                                        updatedMaxPop = min(22, updatedMaxPop + 3)
+                                        logs.add("Turn $nextTurn: Terraformed ${planet.name} to ${updatedType.name}!")
+                                        summary.add("${planet.name}: Terraformed to ${updatedType.name}")
+                                    } else {
+                                        logs.add("Turn $nextTurn: Terraforming on ${planet.name} was skipped because its requirements are no longer met.")
+                                        summary.add("${planet.name}: Terraforming skipped; requirements no longer met")
                                     }
-                                    updatedMaxPop = min(22, updatedMaxPop + 3)
-                                    logs.add("Turn $nextTurn: Terraformed ${planet.name} to ${updatedType.name}!")
-                                    summary.add("${planet.name}: Terraformed to ${updatedType.name}")
                                 }
                                 BuildItemType.MEGASTRUCTURE -> {
                                     val mType = MegastructureType.valueOf(curBuild.itemId)

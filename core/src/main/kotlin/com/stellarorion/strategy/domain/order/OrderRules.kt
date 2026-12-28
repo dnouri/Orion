@@ -305,7 +305,7 @@ object OrderRules {
                 BuildQueueItem(BuildItemType.SHIP, design.name, 0, design.cost, designId = design.id)
             }
             Project.Terraform -> {
-                if (planet.type == PlanetType.GAIA || "planet_3" !in actor.researchedTechs) return null
+                if (!GameEngine.canTerraform(planet, actor)) return null
                 BuildQueueItem(BuildItemType.TERRAFORM, "Planetary Terraforming", 0, TERRAFORM_COST)
             }
             is Project.Mega -> {
