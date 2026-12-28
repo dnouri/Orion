@@ -528,7 +528,7 @@ object OrderRules {
             is FleetOp.Send -> {
                 val dest = world.systems.firstOrNull { it.id == op.destination.value }
                     ?: return RuleResult.Rejected(Reason.UNAVAILABLE)
-                if (fleet.targetSystemId == null && fleet.originSystemId == dest.id) {
+                if (fleet.targetSystemId == dest.id || (fleet.targetSystemId == null && fleet.originSystemId == dest.id)) {
                     return RuleResult.Rejected(Reason.UNAVAILABLE)
                 }
                 val origin = world.systems.firstOrNull { it.id == fleet.originSystemId }
@@ -542,7 +542,13 @@ object OrderRules {
                     totalTurns = travelTurns,
                     autoExplore = false
                 )
-                RuleResult.Accepted(replaceFleet(world, nextFleet), OwnNotice("Fleet dispatched. Turns to arrival: $travelTurns."))
+                val routeSurveyed = origin != null && actor.id in origin.exploredBy && actor.id in dest.exploredBy
+                val notice = if (routeSurveyed) {
+                    "Fleet dispatched. Turns to arrival: $travelTurns."
+                } else {
+                    "Fleet dispatched. Arrival time uncertain until the destination is surveyed."
+                }
+                RuleResult.Accepted(replaceFleet(world, nextFleet), OwnNotice(notice))
             }
             is FleetOp.Formation -> RuleResult.Accepted(
                 replaceFleet(world, fleet.copy(formation = op.value)),

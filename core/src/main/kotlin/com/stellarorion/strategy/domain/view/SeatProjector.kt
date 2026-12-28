@@ -158,7 +158,9 @@ object SeatProjector {
                 x = f.x,
                 y = f.y,
                 progress = f.progress,
-                totalTurns = f.totalTurns,
+                totalTurns = f.totalTurns.takeIf {
+                    f.targetSystemId == null || (f.originSystemId in surveyedIds && f.targetSystemId in surveyedIds)
+                },
                 currentTurn = f.currentTurn,
                 formation = f.formation,
                 exploring = f.autoExplore,

@@ -165,7 +165,9 @@ object SeatViewValidator {
             require(fleet.from in chart && (fleet.to == null || fleet.to in chart))
             require(fleet.to != null || surveys[fleet.from]?.live != null)
             require(fleet.admiral == null || fleet.admiral in admirals)
-            require(fleet.progress in 0..100 && fleet.totalTurns >= 1 && fleet.currentTurn in 0..fleet.totalTurns)
+            require(fleet.progress in 0..100 && fleet.currentTurn >= 0)
+            fleet.totalTurns?.let { require(it >= 1 && fleet.currentTurn <= it) }
+            if (fleet.to == null) require(fleet.totalTurns != null)
             require(fleet.ships.isNotEmpty())
             fleet.ships.index(designs.size + HullSize.entries.size) { it.designId }
             for (stack in fleet.ships) {

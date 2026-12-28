@@ -5,6 +5,7 @@ import com.stellarorion.strategy.domain.order.*
 import com.stellarorion.strategy.domain.view.Seat
 import com.stellarorion.strategy.domain.view.SeatProjector
 import com.stellarorion.strategy.domain.view.SeatView
+import com.stellarorion.strategy.domain.view.toUiGameBoard
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -284,7 +285,7 @@ class HostLedgerTest {
     }
 
     @Test
-    fun aFleetDispatchReplyDoesNotNameAnUnsurveyedDestination() = runBlocking {
+    fun hiddenWormholeDispatchMatchesANormalRouteWithoutRevealingEta() = runBlocking {
         val seats = mapOf(Seat.HOST to RaceId.TERRAN, Seat.TWO to RaceId.PSILON)
         val mapping = HostLedger.defaultEmpireIds(seats.keys)
         val base = HostLedger.createNetworkGame(seats, GameSettings(aiCount = 0))
@@ -292,28 +293,127 @@ class HostLedgerTest {
         val fleet = base.fleets.single { it.empireId == guest }
         val target = base.systems.first { it.planets.all { p -> p.owner == null } }
         val secret = "SECRET_UNCHARTED_NAME"
-        val world = base.copy(
+        fun world(withWormhole: Boolean) = base.copy(
             playerEmpireId = guest,
             activeHumanIndex = 1,
-            systems = base.systems.map { system ->
+            systems = base.systems.map { original ->
+                val system = original.copy(wormholeTargetId = null)
                 when (system.id) {
                     target.id -> system.copy(name = secret, exploredBy = emptyList(), x = 0.9f, y = 0.9f)
-                    fleet.originSystemId -> system.copy(x = 0.1f, y = 0.1f, wormholeTargetId = target.id)
+                    fleet.originSystemId -> system.copy(
+                        x = 0.1f,
+                        y = 0.1f,
+                        wormholeTargetId = target.id.takeIf { withWormhole }
+                    )
                     else -> system
                 }
             }
         )
+        HostLedger().use { hiddenLedger ->
+            HostLedger().use { normalLedger ->
+                val hiddenStart = hiddenLedger.startFromWorld(world(true), mapping) as LedgerStartResult.Started
+                val normalStart = normalLedger.startFromWorld(world(false), mapping) as LedgerStartResult.Started
+                assertEquals(hiddenStart.views, normalStart.views)
+                val order = Order.Fleet(FleetId(fleet.id), FleetOp.Send(BeaconId(target.id)))
+                val hidden = hiddenLedger.submit(Seat.TWO, hiddenStart.sessionGeneration, hiddenStart.bindings.getValue(Seat.TWO), 1, 1, order)
+                    as LedgerSubmitResult.Accepted
+                val normal = normalLedger.submit(Seat.TWO, normalStart.sessionGeneration, normalStart.bindings.getValue(Seat.TWO), 1, 1, order)
+                    as LedgerSubmitResult.Accepted
+                val hiddenView = hidden.views.getValue(Seat.TWO)
+                val normalView = normal.views.getValue(Seat.TWO)
+
+                assertEquals("An unknown shortcut must not change the immediate view", normalView, hiddenView)
+                assertEquals("An unknown shortcut must not change the receipt", normal.notice, hidden.notice)
+                assertNull(hiddenView.ownFleets.single().totalTurns)
+                assertNull(hiddenView.surveys.single { it.at.value == fleet.originSystemId }.knownWormholeTo)
+                val normalBoard = normalView.toUiGameBoard(
+                    normal.revision,
+                    com.stellarorion.strategy.domain.view.BoardSource.JOINED_ONLINE,
+                    true
+                )
+                val hiddenBoard = hiddenView.toUiGameBoard(
+                    hidden.revision,
+                    com.stellarorion.strategy.domain.view.BoardSource.JOINED_ONLINE,
+                    true
+                )
+                assertEquals(normalBoard, hiddenBoard)
+                val route = FleetId(hiddenView.ownFleets.single().id.value)
+                assertTrue(hiddenBoard.observation.fleetArrivalEstimates.containsKey(route))
+                assertNull(hiddenBoard.observation.fleetArrivalEstimates.getValue(route))
+                val hiddenReply = HostFrame.Reply(hidden.seq, WireResult.Accepted(hidden.revision, hidden.notice), hidden.revision, hiddenView)
+                val normalReply = HostFrame.Reply(normal.seq, WireResult.Accepted(normal.revision, normal.notice), normal.revision, normalView)
+                assertArrayEquals(TableWire.host(normalReply).body, TableWire.host(hiddenReply).body)
+                assertFalse(TableWire.host(hiddenReply).body.decodeToString().contains(secret))
+                assertArrayEquals(TableWire.host(HostFrame.Position(hidden.revision, hiddenView)).body, hidden.encodedViews.getValue(Seat.TWO))
+            }
+        }
+    }
+
+    @Test
+    fun surveyedWormholeStillProvidesItsOneTurnShortcut() = runBlocking {
+        val seats = mapOf(Seat.HOST to RaceId.TERRAN)
+        val mapping = HostLedger.defaultEmpireIds(seats.keys)
+        val base = HostLedger.createNetworkGame(seats, GameSettings(aiCount = 0))
+        val host = mapping.getValue(Seat.HOST)
+        val fleet = base.fleets.single { it.empireId == host }
+        val target = base.systems.first { it.planets.all { p -> p.owner == null } }
+        val world = base.copy(systems = base.systems.map { original ->
+            val system = original.copy(wormholeTargetId = null)
+            when (system.id) {
+                target.id -> system.copy(exploredBy = listOf(host), x = 0.9f, y = 0.9f)
+                fleet.originSystemId -> system.copy(x = 0.1f, y = 0.1f, wormholeTargetId = target.id)
+                else -> system
+            }
+        })
         HostLedger().use { ledger ->
             val start = ledger.startFromWorld(world, mapping) as LedgerStartResult.Started
-            val order = Order.Fleet(FleetId(fleet.id), FleetOp.Send(BeaconId(target.id)))
-            val result = ledger.submit(Seat.TWO, start.sessionGeneration, start.bindings.getValue(Seat.TWO), 1, 1, order)
-                as LedgerSubmitResult.Accepted
-            val view = result.views.getValue(Seat.TWO)
-            assertEquals(target.id, view.ownFleets.single().to?.value)
-            assertTrue(view.surveys.none { it.at.value == target.id })
-            val reply = HostFrame.Reply(result.seq, WireResult.Accepted(result.revision, result.notice), result.revision, view)
-            assertFalse(TableWire.host(reply).body.decodeToString().contains(secret))
-            assertArrayEquals(TableWire.host(HostFrame.Position(result.revision, view)).body, result.encodedViews.getValue(Seat.TWO))
+            val home = start.views.getValue(Seat.HOST).surveys.single { it.at.value == fleet.originSystemId }
+            assertEquals(target.id, home.knownWormholeTo?.value)
+            val result = ledger.submit(
+                Seat.HOST,
+                start.sessionGeneration,
+                start.bindings.getValue(Seat.HOST),
+                1,
+                1,
+                Order.Fleet(FleetId(fleet.id), FleetOp.Send(BeaconId(target.id)))
+            ) as LedgerSubmitResult.Accepted
+            assertEquals(1, result.views.getValue(Seat.HOST).ownFleets.single().totalTurns)
+            assertEquals(1, ledger.snapshotForLocalSave()!!.fleets.single { it.id == fleet.id }.totalTurns)
+            assertEquals("Fleet dispatched. Turns to arrival: 1.", result.notice?.text)
+            val board = result.views.getValue(Seat.HOST).toUiGameBoard(
+                result.revision,
+                com.stellarorion.strategy.domain.view.BoardSource.HOSTED_ONLINE,
+                true
+            )
+            assertEquals(1, board.observation.fleetArrivalEstimates.getValue(FleetId(fleet.id)))
+        }
+    }
+
+    @Test
+    fun unchangedDispatchDoesNotAdvanceRevisionButRerouteDoes() = runBlocking {
+        val seats = mapOf(Seat.HOST to RaceId.TERRAN)
+        val mapping = HostLedger.defaultEmpireIds(seats.keys)
+        val world = HostLedger.createNetworkGame(seats, GameSettings(aiCount = 0))
+        val host = mapping.getValue(Seat.HOST)
+        val fleet = world.fleets.single { it.empireId == host }
+        val destinations = world.systems.filter { it.id != fleet.originSystemId }.take(2)
+        HostLedger().use { ledger ->
+            val start = ledger.startFromWorld(world, mapping) as LedgerStartResult.Started
+            suspend fun dispatch(seq: Long, revision: Long, destination: String) = ledger.submit(
+                Seat.HOST,
+                start.sessionGeneration,
+                start.bindings.getValue(Seat.HOST),
+                seq,
+                revision,
+                Order.Fleet(FleetId(fleet.id), FleetOp.Send(BeaconId(destination)))
+            )
+            val first = dispatch(1, start.revision, destinations[0].id) as LedgerSubmitResult.Accepted
+            val unchanged = dispatch(2, first.revision, destinations[0].id)
+            assertEquals(LedgerSubmitResult.Rejected(Reason.UNAVAILABLE, first.revision, 2), unchanged)
+            assertEquals(first.revision, ledger.currentRevision())
+            val reroute = dispatch(3, first.revision, destinations[1].id) as LedgerSubmitResult.Accepted
+            assertEquals(first.revision + 1, reroute.revision)
+            assertEquals(destinations[1].id, reroute.views.getValue(Seat.HOST).ownFleets.single().to?.value)
         }
     }
 

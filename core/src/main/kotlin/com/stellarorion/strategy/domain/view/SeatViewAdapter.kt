@@ -27,7 +27,8 @@ data class BoardObservation(
     val knownOwnership: Map<PlanetId, Knowledge<EmpireId?>>,
     val currentBiomes: Map<PlanetId, Knowledge<PlanetType>>,
     val fleetCapabilities: Map<FleetId, FleetCapabilities>,
-    val sightings: List<FleetSighting>
+    val sightings: List<FleetSighting>,
+    val fleetArrivalEstimates: Map<FleetId, Int?> = emptyMap()
 )
 
 data class UiGameBoard(
@@ -143,7 +144,8 @@ fun SeatView.toUiGameBoard(
                     colonyShips = fleet.colonyShips
                 )
             },
-            sightings = sightings.toList()
+            sightings = sightings.toList(),
+            fleetArrivalEstimates = ownFleets.associate { it.id to it.totalTurns }
         )
     )
 }
@@ -415,7 +417,7 @@ private fun MyFleet.toFleet(myId: String): Fleet = Fleet(
     targetSystemId = to?.value,
     originSystemId = from.value,
     progress = progress,
-    totalTurns = totalTurns,
+    totalTurns = totalTurns ?: maxOf(1, currentTurn),
     currentTurn = currentTurn,
     ships = ships.map { FleetShip(it.designId, it.count, it.xp, it.veteran) },
     formation = formation,

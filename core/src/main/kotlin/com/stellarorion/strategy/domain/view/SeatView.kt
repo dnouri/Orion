@@ -197,7 +197,7 @@ data class MyFleet(
     val x: Float,
     val y: Float,
     val progress: Int,
-    val totalTurns: Int = 1,
+    val totalTurns: Int? = 1,
     val currentTurn: Int = 0,
     val formation: BattleFormation,
     val exploring: Boolean,
