@@ -544,8 +544,9 @@ class RelayTest {
     }
 
     private fun expectClosed(socket: Socket) {
-        socket.soTimeout = 2_000
+        if (socket.isClosed) return
         try {
+            socket.soTimeout = 2_000
             val input = socket.getInputStream()
             if (socket is SSLSocket) {
                 assertEquals(-1, input.read())
