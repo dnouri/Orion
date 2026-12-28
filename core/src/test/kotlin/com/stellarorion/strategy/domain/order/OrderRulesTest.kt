@@ -242,7 +242,17 @@ class OrderRulesTest {
             HullSize.DESTROYER,
             listOf(ComponentId("engine_nuclear"), ComponentId("weapon_laser"))
         )
-        val expectedQuote = Shipyard.quote(validSpec, emptySet())!!
+        val expectedQuote = DesignQuote(
+            space = 5,
+            slots = 2,
+            attack = 18,
+            defense = 0,
+            hp = 80,
+            speed = 2,
+            cost = 125,
+            special = SpecialModule.NONE
+        )
+        assertEquals(expectedQuote, Shipyard.quote(validSpec, emptySet()))
         val created = OrderRules.apply(world, p1, Order.Empire(EmpireOp.Blueprint(validSpec)))
         assertTrue(created is RuleResult.Accepted)
         world = (created as RuleResult.Accepted).next
@@ -254,6 +264,8 @@ class OrderRulesTest {
         assertEquals(expectedQuote.hp, design.hp)
         assertEquals(expectedQuote.speed, design.speed)
         assertEquals(expectedQuote.cost, design.cost)
+        assertEquals(SpecialModule.NONE, design.special)
+        assertEquals(35, GameData.SHIP_HULLS.getValue(HullSize.DESTROYER).alloyCost)
 
         val queued = OrderRules.apply(
             world,
@@ -438,6 +450,9 @@ class OrderRulesTest {
             mapOf(com.stellarorion.strategy.domain.view.Seat.HOST to p1), emptyMap()
         )
         assertFalse(civilianView.ownFleets.single { it.id.value == civilianFleet.id }.canFightInOrbit)
+        val landing = OrderRules.apply(civilianWorld, p1, Order.AtPlanet(PlanetId(targetPlanet.id), OrbitOp.LAND))
+        assertTrue(landing is RuleResult.Accepted)
+        assertEquals(1, (landing as RuleResult.Accepted).next.activeInvasion?.transportsCommitted)
 
         val warship = transport.copy(id = "design_warship", name = "Line Destroyer", hull = HullSize.DESTROYER)
         val militaryWorld = civilianWorld.copy(
@@ -447,5 +462,33 @@ class OrderRulesTest {
         val accepted = OrderRules.apply(militaryWorld, p1, Order.AtPlanet(PlanetId(targetPlanet.id), OrbitOp.ENGAGE))
         assertTrue(accepted is RuleResult.Accepted)
         assertNotNull((accepted as RuleResult.Accepted).next.activeCombat)
+    }
+
+    @Test
+    fun customColonyHullSettlesAndIsConsumed() {
+        val world = twoHumanWorld()
+        val p1 = world.playerEmpireId
+        val (targetSystem, targetPlanet) = firstUnownedPlanet(world)
+        val colony = ShipDesign(
+            id = "design_colony", empireId = p1, name = "Colony Ark", hull = HullSize.COLONY_SHIP,
+            components = listOf("engine_nuclear"), attack = 100, defense = 100, hp = 100, speed = 3, cost = 100
+        )
+        val carrier = Fleet(
+            id = "colony_carrier", empireId = p1, x = targetSystem.x, y = targetSystem.y,
+            originSystemId = targetSystem.id, progress = 100, totalTurns = 1, currentTurn = 1,
+            ships = listOf(FleetShip(colony.id, 1))
+        )
+        val ready = world.copy(
+            empires = world.empires.map { if (it.id == p1) it.copy(customDesigns = listOf(colony)) else it },
+            systems = world.systems.map { if (it.id == targetSystem.id) it.copy(guardian = null) else it },
+            fleets = world.fleets.filter { it.empireId != p1 } + carrier
+        )
+
+        val settled = OrderRules.apply(ready, p1, Order.AtPlanet(PlanetId(targetPlanet.id), OrbitOp.SETTLE))
+
+        assertTrue(settled is RuleResult.Accepted)
+        val next = (settled as RuleResult.Accepted).next
+        assertEquals(p1, next.systems.flatMap { it.planets }.first { it.id == targetPlanet.id }.owner)
+        assertTrue(next.fleets.none { it.id == carrier.id })
     }
 }

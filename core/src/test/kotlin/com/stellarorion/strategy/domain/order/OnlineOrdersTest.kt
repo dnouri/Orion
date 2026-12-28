@@ -48,6 +48,32 @@ class OnlineOrdersTest {
     }
 
     @Test
+    fun staleQueuedTerraformDoesNotIncreaseGaiaCapacityAgain() {
+        val ready = withTech("planet_3").withHome(
+            colony.copy(type = PlanetType.TERRAN, maxPopulation = 12)
+        )
+        val queued = ready.accept(enqueue(Project.Terraform)).accept(enqueue(Project.Terraform))
+        val first = queued
+            .accept(Order.Colony(PlanetId(colony.id), ColonyOp.Rush))
+            .accept(Order.EndStrategyTurn)
+            .accept(Order.EndStrategyTurn)
+        val gaia = first.systems.flatMap { it.planets }.first { it.id == colony.id }
+        assertEquals(PlanetType.GAIA, gaia.type)
+        assertEquals(15, gaia.maxPopulation)
+        assertEquals(BuildItemType.TERRAFORM, gaia.currentBuild?.type)
+
+        val second = first
+            .accept(Order.Colony(PlanetId(colony.id), ColonyOp.Rush))
+            .accept(Order.EndStrategyTurn)
+            .accept(Order.EndStrategyTurn)
+        val completed = second.systems.flatMap { it.planets }.first { it.id == colony.id }
+        assertEquals(PlanetType.GAIA, completed.type)
+        assertEquals(15, completed.maxPopulation)
+        assertNull(completed.currentBuild)
+        assertTrue(completed.buildQueue.isEmpty())
+    }
+
+    @Test
     fun onlyTheSoleColonizerMayChangeAnInstallationAndEachSystemReservesOneMega() {
         val starbase = Order.System(BeaconId(home.id), SystemOp.STARBASE)
         val vacant = withTech("mega_1").withHome(colony, second)
