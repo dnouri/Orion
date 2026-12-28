@@ -154,9 +154,29 @@ class TableLoopbackTest(private val mode: Mode) {
         )
         assertEquals(Reason.UNAVAILABLE, (foreign.result as MoveResult.Rejected).reason)
         assertEquals(twoTurn.revision, foreign.position.revision)
+        val beforePurchase = foreign.position.view.me.wallet
         val bought = foreign.position.move!!.play(Order.Empire(EmpireOp.Market(Resource.ALLOYS, MarketSide.BUY)))
         assertTrue(bought.result is MoveResult.Accepted)
-        val guestTaxed = bought.position.move!!.play(Order.Empire(EmpireOp.Tax(TaxPercent.from(31))))
+        val afterPurchase = beforePurchase.copy(bc = beforePurchase.bc - 80, alloys = beforePurchase.alloys + 40)
+        assertEquals(afterPurchase, bought.position.view.me.wallet)
+        val buyer = host.snapshotForLocalSave()!!.empires.single { it.id == "emp_two" }
+        assertEquals(afterPurchase.bc, buyer.bc)
+        assertEquals(afterPurchase.alloys, buyer.alloys)
+
+        val guestSpec = BlueprintSpec.from(DisplayName.parse("Mira's escort"), HullSize.DESTROYER, blueprint.components)
+        val designed = bought.position.move!!.play(Order.Empire(EmpireOp.Blueprint(guestSpec)))
+        assertTrue(designed.result is MoveResult.Accepted)
+        val guestDesign = designed.position.view.me.designs.single { it.spec == guestSpec }
+        assertEquals(125, guestDesign.quote.cost)
+        val guestColony = designed.position.view.ownColonies.single()
+        val project = Project.Blueprint(guestDesign.id)
+        val guestQueue = designed.position.move!!.play(Order.Colony(guestColony.id, ColonyOp.Enqueue(project)))
+        assertTrue(guestQueue.result is MoveResult.Accepted)
+        assertEquals(project, guestQueue.position.view.ownColonies.single().building?.project)
+        val rushed = guestQueue.position.move!!.play(Order.Colony(guestColony.id, ColonyOp.Rush))
+        assertTrue(rushed.result is MoveResult.Accepted)
+        assertEquals(afterPurchase.bc - 250, rushed.position.view.me.wallet.bc)
+        val guestTaxed = rushed.position.move!!.play(Order.Empire(EmpireOp.Tax(TaxPercent.from(31))))
         assertTrue(guestTaxed.result is MoveResult.Accepted)
         val twoEnded = guestTaxed.position.move!!.play(Order.EndStrategyTurn)
         assertTrue(twoEnded.result is MoveResult.Accepted)
@@ -175,7 +195,11 @@ class TableLoopbackTest(private val mode: Mode) {
         assertTrue(world.systems.flatMap { it.planets }.any { it.currentBuild?.designId == queuedDesign.id })
         val twoEmpire = world.empires.single { it.id == "emp_two" }
         assertEquals(31, twoEmpire.taxRate)
-        assertTrue(twoEmpire.alloys >= 40)
+        assertEquals(afterPurchase.alloys - 35 + 3, twoEmpire.alloys)
+        assertEquals(guestDesign.id.value, twoEmpire.customDesigns.single().id)
+        assertEquals(1, world.fleets.filter { it.empireId == twoEmpire.id }.flatMap { it.ships }
+            .single { it.designId == guestDesign.id.value }.count)
+        assertTrue(guestDesign.id.value !in hostEmpire.customDesigns.map { it.id })
 
         val receivedTwoPosition = two.playing()
         val twoFrame = TableWire.host(HostFrame.Position(receivedTwoPosition.revision, receivedTwoPosition.view))
