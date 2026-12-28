@@ -183,7 +183,7 @@ data class MyColony(
 data class ShipStack(
     val designId: String,
     val label: String,
-    val hull: HullSize,
+    val hull: HullSize?,
     val count: Int,
     val veteran: Int,
     val xp: Int = 0

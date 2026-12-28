@@ -141,7 +141,7 @@ object SeatProjector {
 
         val ownFleets = world.fleets.filter { it.empireId == empireId }.map { f ->
             val stacks = f.ships.map { s ->
-                val hull = GameEngine.hullOf(s.designId, meEmp.customDesigns) ?: HullSize.DESTROYER
+                val hull = GameEngine.hullOf(s.designId, meEmp)
                 ShipStack(
                     designId = s.designId,
                     label = GameData.shipDisplayName(s.designId, meEmp.customDesigns),
@@ -166,10 +166,10 @@ object SeatProjector {
                 exploring = f.autoExplore,
                 admiral = f.admiralId?.let(::LeaderId),
                 ships = stacks,
-                canFightInOrbit = f.targetSystemId == null && OrderRules.combatWarshipStrength(f, meEmp.customDesigns) > 0,
-                troopTransports = GameEngine.transportCount(f, meEmp.customDesigns),
+                canFightInOrbit = f.targetSystemId == null && GameEngine.warshipStrength(f, meEmp) > 0,
+                troopTransports = GameEngine.transportCount(f, meEmp),
                 colonyShips = f.ships.filter {
-                    GameEngine.hullOf(it.designId, meEmp.customDesigns) == HullSize.COLONY_SHIP
+                    GameEngine.hullOf(it.designId, meEmp) == HullSize.COLONY_SHIP
                 }.sumOf { it.count }
             )
         }

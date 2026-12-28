@@ -38,7 +38,29 @@ object GameEngine {
         Triple("res_mutual_defense", "Mutual Defense Doctrine", "Alliance partners grant +10% bonus trade income.")
     )
 
-    private val civilianHulls = setOf("colony_ship", "transport_ship", "science_vessel")
+    /** Hull behind a fleet slot, resolved from the standard catalog or the owning empire's designs. */
+    fun hullOf(designId: String, empire: Empire): HullSize? =
+        GameData.hullForShip(designId)?.id
+            ?: empire.customDesigns.firstOrNull { it.id == designId && it.empireId == empire.id }?.hull
+
+    private fun combatHull(designId: String, empire: Empire): ShipHull? =
+        hullOf(designId, empire)
+            ?.let(GameData.SHIP_HULLS::get)
+            ?.takeUnless { it.isCivilian }
+
+    fun isWarship(designId: String, empire: Empire): Boolean = combatHull(designId, empire) != null
+
+    /** Combat value of the warships in a fleet; civilians and unknown designs count as zero. */
+    fun warshipStrength(fleet: Fleet, empire: Empire): Int = fleet.ships.sumOf { ship ->
+        (combatHull(ship.designId, empire)?.defaultSlots ?: 0) * 6 * ship.count
+    }
+
+    fun empireWarshipStrength(fleets: List<Fleet>, empire: Empire): Int =
+        fleets.filter { it.empireId == empire.id }.sumOf { warshipStrength(it, empire) }
+
+    /** Troop transports in a fleet: the standard hull or one of the owning empire's custom designs. */
+    fun transportCount(fleet: Fleet, empire: Empire): Int =
+        fleet.ships.filter { hullOf(it.designId, empire) == HullSize.TRANSPORT_SHIP }.sumOf { it.count }
 
     // Relations at or below this value let an AI declare war once it is strong enough.
     private fun warRelationThreshold(difficulty: Difficulty): Int = when (difficulty) {
@@ -70,27 +92,6 @@ object GameEngine {
         if (from == null || to == null) return 1
         return travelTurns(hypot(to.x - from.x, to.y - from.y), empire)
     }
-
-    fun isWarship(designId: String): Boolean = designId.lowercase() !in civilianHulls
-
-    /** Combat value of the warships in a fleet; civilians count as zero. */
-    fun warshipStrength(fleet: Fleet): Int = fleet.ships.sumOf { s ->
-        if (!isWarship(s.designId)) 0 else {
-            val slots = GameData.hullForShip(s.designId)?.defaultSlots ?: 5
-            slots * 6 * s.count
-        }
-    }
-
-    fun empireWarshipStrength(fleets: List<Fleet>, empireId: String): Int =
-        fleets.filter { it.empireId == empireId }.sumOf { warshipStrength(it) }
-
-    /** Hull behind a fleet slot: the standard hull with that id, else the custom design's hull. */
-    fun hullOf(designId: String, customDesigns: List<ShipDesign>): HullSize? =
-        GameData.hullForShip(designId)?.id ?: customDesigns.firstOrNull { it.id == designId }?.hull
-
-    /** Troop transports in a fleet: the standard hull or custom designs built on it. */
-    fun transportCount(fleet: Fleet, customDesigns: List<ShipDesign> = emptyList()): Int =
-        fleet.ships.filter { hullOf(it.designId, customDesigns) == HullSize.TRANSPORT_SHIP }.sumOf { it.count }
 
     /** Garrison a colony fields against a landing: its people, plus twice as much for every soldier. */
     fun garrisonTroops(planet: Planet): Int =
@@ -189,7 +190,7 @@ object GameEngine {
         if (res.sessionTurn <= 0 || nextTurn <= res.sessionTurn) return senateIn
 
         val president = senateIn.presidentEmpireId
-        val topMilitaryId = empires.maxByOrNull { empireWarshipStrength(fleets, it.id) }?.id
+        val topMilitaryId = empires.maxByOrNull { empireWarshipStrength(fleets, it) }?.id
         var votesFor = res.votesFor
         var votesAgainst = res.votesAgainst
         empires.filter { !it.isPlayer }.forEach { ai ->
@@ -235,8 +236,7 @@ object GameEngine {
 
     /** Alloys a queued hull costs when it leaves the yard; custom designs pay their hull's price. */
     private fun alloyCostOf(item: BuildQueueItem, empire: Empire): Int {
-        val design = item.designId?.let { id -> empire.customDesigns.firstOrNull { it.id == id } }
-        val hull = design?.hull ?: GameData.hullForShip(item.itemId)?.id
+        val hull = hullOf(item.designId ?: item.itemId, empire)
         return hull?.let { GameData.SHIP_HULLS[it]?.alloyCost } ?: 0
     }
 
@@ -844,8 +844,8 @@ object GameEngine {
             val empFleets = fleets.filter { it.empireId == emp.id }
             val fleetUpkeepRaw = empFleets.sumOf { f ->
                 f.ships.sumOf { s ->
-                    val hull = HullSize.entries.firstOrNull { it.name.equals(s.designId, true) }
-                    (hull?.let { GameData.SHIP_HULLS[it]?.upkeepBc } ?: 2) * s.count
+                    val hull = hullOf(s.designId, emp)
+                    (hull?.let { GameData.SHIP_HULLS[it]?.upkeepBc } ?: 0) * s.count
                 }
             }
             val fleetUpkeep = (fleetUpkeepRaw * (1.0 + emp.bonuses.upkeepMod + govUpkeep + (if (armsLimitActive) 0.15 else 0.0))).roundToInt().coerceAtLeast(0)
@@ -972,7 +972,7 @@ object GameEngine {
                 // Ancient guardians: weak fleets are destroyed, strong ones claim the reward.
                 val activeGuardian = targetSys.guardian?.takeIf { !it.defeated }
                 if (activeGuardian != null) {
-                    val strength = warshipStrength(activeFleet)
+                    val strength = warshipStrength(activeFleet, fleetEmpire)
                     if (strength >= activeGuardian.power) {
                         systems = systems.map { s ->
                             if (s.id == targetSys.id) {
@@ -998,7 +998,7 @@ object GameEngine {
                     p.owner?.takeIf { it != activeFleet.empireId && atWarWith(activeFleet.empireId, it) }
                 }
                 val enemyOwner = hostileFleet?.empireId ?: hostilePlanetOwner
-                val arrivedWithEscorts = warshipStrength(activeFleet) > 0
+                val arrivedWithEscorts = warshipStrength(activeFleet, fleetEmpire) > 0
                 if (enemyOwner != null && combatTriggeredSystem == null && arrivedWithEscorts) {
                     combatTriggeredSystem = targetSys
                     combatAttackerId = activeFleet.empireId
@@ -1006,7 +1006,7 @@ object GameEngine {
                 }
                 logs.add("Turn $nextTurn: Fleet arrived at ${targetSys.name}.")
                 summary.add("Fleet arrived at ${targetSys.name}")
-                if (hostileFleet != null && !arrivedWithEscorts && warshipStrength(hostileFleet) > 0) {
+                if (hostileFleet != null && !arrivedWithEscorts && warshipStrength(hostileFleet, empireById.getValue(hostileFleet.empireId)) > 0) {
                     // Unarmed ships that jump into a hostile battle fleet are lost with all hands.
                     val hostileName = empireById[hostileFleet.empireId]?.name ?: "hostile fleet"
                     logs.add("Turn $nextTurn: Unarmed fleet destroyed at ${targetSys.name} by the $hostileName.")
@@ -1340,9 +1340,9 @@ object GameEngine {
             var status = emp.status
             var relations = emp.relations
             if (!isCrisis) {
-                val aiStrength = empireWarshipStrength(fleets, emp.id)
+                val aiStrength = empireWarshipStrength(fleets, emp)
                 for (human in humans) {
-                    val hStrength = empireWarshipStrength(fleets, human.id)
+                    val hStrength = empireWarshipStrength(fleets, human)
                     val atWar = status[human.id] == DiplomaticStatus.WAR
                     val stance = status[human.id]
                     var rel = (relations[human.id] ?: 50).toFloat()
@@ -1433,11 +1433,21 @@ object GameEngine {
             var alloysSpent = 0
             // The AI keeps a colony ship in stock so it can keep expanding
             // (colonization consumes the ship).
-            val hasColonyShip = fleets.any { f -> f.empireId == emp.id && f.ships.any { it.designId == "colony_ship" && it.count > 0 } }
-            var colonyShipQueued = systems.any { s -> s.planets.any { p -> p.owner == emp.id && p.currentBuild?.itemId == "colony_ship" } }
+            val hasColonyShip = fleets.any { f ->
+                f.empireId == emp.id && f.ships.any { hullOf(it.designId, emp) == HullSize.COLONY_SHIP && it.count > 0 }
+            }
+            var colonyShipQueued = systems.any { s ->
+                s.planets.any { p ->
+                    p.owner == emp.id && p.currentBuild?.let { hullOf(it.designId ?: it.itemId, emp) == HullSize.COLONY_SHIP } == true
+                }
+            }
             // From turn 12 a warring AI adds troop transports so its raids can take colonies.
             val atWarWithHuman = humans.any { status[it.id] == DiplomaticStatus.WAR }
-            var transportQueued = systems.any { s -> s.planets.any { p -> p.owner == emp.id && p.currentBuild?.itemId == "transport_ship" } }
+            var transportQueued = systems.any { s ->
+                s.planets.any { p ->
+                    p.owner == emp.id && p.currentBuild?.let { hullOf(it.designId ?: it.itemId, emp) == HullSize.TRANSPORT_SHIP } == true
+                }
+            }
             systems = systems.map { sys ->
                 val newPlanets = sys.planets.map { planet ->
                     if (planet.owner != emp.id) return@map planet
@@ -1478,10 +1488,10 @@ object GameEngine {
                                 )
                             } else {
                                 // AI hulls are paid in alloys like the player's; an unpaid hull waits fully assembled.
-                                val alloyCost = GameData.hullForShip(curBuild.itemId)?.alloyCost ?: 0
+                                val alloyCost = alloyCostOf(curBuild, emp)
                                 if (alloyDelta - alloysSpent >= alloyCost) {
                                     alloysSpent += alloyCost
-                                    fleets = addShipToSystemFleet(fleets, emp.id, sys, curBuild.itemId)
+                                    fleets = addShipToSystemFleet(fleets, emp.id, sys, curBuild.designId ?: curBuild.itemId)
                                     planet.copy(pops = newPops, currentBuild = null)
                                 } else {
                                     planet.copy(pops = newPops, currentBuild = curBuild.copy(progress = curBuild.cost))
@@ -1510,7 +1520,7 @@ object GameEngine {
                     // land next turn), else claim the nearest free system none of this empire's fleets heads for.
                     val targeted = fleets.filter { it.empireId == emp.id && it.targetSystemId != null }.mapNotNull { it.targetSystemId }.toSet()
                     val enemies = humans.filter { status[it.id] == DiplomaticStatus.WAR }.map { it.id }.toSet()
-                    val aiFleetPower = warshipStrength(fleet)
+                    val aiFleetPower = warshipStrength(fleet, emp)
                     val guardianBlocks = { s: StarSystem -> s.guardian != null && !s.guardian.defeated && aiFleetPower < s.guardian.power }
                     val enemyColony = if (enemies.isEmpty()) null else systems
                         .filter { s -> s.planets.any { p -> p.owner != null && enemies.contains(p.owner) } && !guardianBlocks(s) }
@@ -1530,7 +1540,7 @@ object GameEngine {
                         val targetSys = systems.firstOrNull { it.id == fleet.targetSystemId }
                         if (targetSys != null) {
                             val uncol = targetSys.planets.firstOrNull { it.owner == null }
-                            val colonyShip = fleet.ships.firstOrNull { it.designId == "colony_ship" && it.count > 0 }
+                            val colonyShip = fleet.ships.firstOrNull { hullOf(it.designId, emp) == HullSize.COLONY_SHIP && it.count > 0 }
                             if (uncol != null && colonyShip != null && !isCrisis) {
                                 systems = systems.map { s ->
                                     if (s.id == targetSys.id) {
@@ -1544,7 +1554,7 @@ object GameEngine {
                                 logs.add("Turn $turnNum: ${emp.name} colonized ${uncol.name}.")
                             }
                             var remainingShips = fleet.ships.mapNotNull { s ->
-                                if (uncol != null && colonyShip != null && s.designId == "colony_ship") {
+                                if (uncol != null && colonyShip != null && s.designId == colonyShip.designId) {
                                     val next = s.count - 1
                                     if (next > 0) s.copy(count = next) else null
                                 } else s
@@ -1558,12 +1568,16 @@ object GameEngine {
                             val raidOwner = raidTarget?.owner
                             if (raidTarget != null && raidOwner != null) {
                                 val defenderId = raidOwner
-                                val defended = fleets.any { it.empireId == defenderId && it.originSystemId == targetSys.id && it.targetSystemId == null && warshipStrength(it) > 0 } ||
+                                val defended = fleets.any { candidate ->
+                                    val defender = empires.firstOrNull { it.id == defenderId }
+                                    candidate.empireId == defenderId && candidate.originSystemId == targetSys.id && candidate.targetSystemId == null &&
+                                        defender != null && warshipStrength(candidate, defender) > 0
+                                } ||
                                     targetSys.starbase != null ||
                                     targetSys.planets.any { it.owner == defenderId && it.buildings.contains(BuildingType.MISSILE_BASE) }
-                                val transports = remainingShips.filter { it.designId == "transport_ship" }.sumOf { it.count }
+                                val transports = remainingShips.filter { hullOf(it.designId, emp) == HullSize.TRANSPORT_SHIP }.sumOf { it.count }
                                 if (defended || transports == 0) {
-                                    if (defended && warshipStrength(fleet) > 0 && attack == null) {
+                                    if (defended && warshipStrength(fleet, emp) > 0 && attack == null) {
                                         attack = AIAttack(targetSys.id, emp.id, defenderId)
                                         summary.add("${emp.name} fleet arrived at ${targetSys.name}: orbital battle!")
                                     }
@@ -1592,7 +1606,7 @@ object GameEngine {
                                         summary.add("${raidTarget.name}: garrison repelled ${emp.name}!")
                                     }
                                     remainingShips = remainingShips.mapNotNull { s ->
-                                        if (s.designId == "transport_ship") null else s
+                                        if (hullOf(s.designId, emp) == HullSize.TRANSPORT_SHIP) null else s
                                     }
                                 }
                             }
@@ -1647,28 +1661,29 @@ object GameEngine {
         defenderId: String,
         gameState: GameState? = null
     ): CombatState? {
-        val atkEmp = gameState?.empires?.firstOrNull { it.id == attackerId }
+        val atkEmp = gameState?.empires?.firstOrNull { it.id == attackerId } ?: return null
         val defEmp = gameState?.empires?.firstOrNull { it.id == defenderId }
         val atkFleet = gameState?.fleets?.firstOrNull { it.empireId == attackerId && it.originSystemId == systemId && it.targetSystemId == null }
         val defFleet = gameState?.fleets?.firstOrNull { it.empireId == defenderId && it.originSystemId == systemId && it.targetSystemId == null }
         val sys = gameState?.systems?.firstOrNull { it.id == systemId }
         val isNebula = sys?.nebula == true
-        val rawAtkShips = atkFleet?.ships?.filter { isWarship(it.designId) }.orEmpty()
+        val rawAtkShips = atkFleet?.ships.orEmpty().mapNotNull { ship ->
+            combatHull(ship.designId, atkEmp)?.let { ship to it }
+        }
         if (rawAtkShips.isEmpty()) return null
 
         val atkFormation = atkFleet?.formation ?: BattleFormation.STANDARD
         val atkAdmiral = atkEmp?.leaders?.firstOrNull { it.id == atkFleet?.admiralId && it.role == LeaderRole.ADMIRAL }
-        val govCombat = if (atkEmp?.government == GovernmentType.AUTOCRACY) 0.20 else 0.0
+        val govCombat = if (atkEmp.government == GovernmentType.AUTOCRACY) 0.20 else 0.0
         val admiralBonus = (atkAdmiral?.bonusVal ?: 0.0) * (1.0 + ((atkAdmiral?.level ?: 1) - 1) * 0.2)
-        val atkMod = 1.0 + (atkEmp?.bonuses?.combat ?: 0.0) + govCombat + admiralBonus + (if (atkFormation == BattleFormation.WEDGE) 0.20 else 0.0)
+        val atkMod = 1.0 + atkEmp.bonuses.combat + govCombat + admiralBonus + (if (atkFormation == BattleFormation.WEDGE) 0.20 else 0.0)
         val atkDefMod = 1.0 + (if (atkFormation == BattleFormation.PHALANX) 0.25 else 0.0)
         val atkSpdBonus = (if (atkFormation == BattleFormation.FLANK) 1 else 0) + (if (atkAdmiral != null) 1 else 0)
-        val atkShieldMod = 1.0 + (atkEmp?.bonuses?.shieldBonus ?: 0.0)
+        val atkShieldMod = 1.0 + atkEmp.bonuses.shieldBonus
 
-        val atkUnits = rawAtkShips.take(4).mapIndexed { idx, fs ->
-            val custom = atkEmp?.customDesigns?.firstOrNull { it.id == fs.designId }
-            val hull = custom?.hull ?: HullSize.entries.firstOrNull { it.name.equals(fs.designId, true) } ?: HullSize.DESTROYER
-            val hullDef = GameData.SHIP_HULLS.getValue(hull)
+        val atkUnits = rawAtkShips.take(4).mapIndexed { idx, (fs, hullDef) ->
+            val custom = atkEmp.customDesigns.firstOrNull { it.id == fs.designId }
+            val hull = hullDef.id
             val vetMult = 1.0 + (fs.vetLevel * 0.12)
             val baseHp = ((custom?.hp ?: hullDef.hp) * vetMult).roundToInt()
             val baseAtk = custom?.attack ?: (hullDef.defaultSlots * 6)
@@ -1728,11 +1743,12 @@ object GameEngine {
         val defFormation = defFleet?.formation ?: BattleFormation.STANDARD
         val defMod = 1.0 + (defEmp?.bonuses?.combat ?: 0.0) + (if (defFormation == BattleFormation.WEDGE) 0.20 else 0.0)
         val defDefMod = 1.0 + (if (defFormation == BattleFormation.PHALANX) 0.25 else 0.0)
-        val rawDefShips = defFleet?.ships?.filter { isWarship(it.designId) }.orEmpty()
-        rawDefShips.take(3).forEachIndexed { idx, fs ->
+        val rawDefShips = defFleet?.ships.orEmpty().mapNotNull { ship ->
+            defEmp?.let { combatHull(ship.designId, it) }?.let { ship to it }
+        }
+        rawDefShips.take(3).forEachIndexed { idx, (fs, hullDef) ->
             val custom = defEmp?.customDesigns?.firstOrNull { it.id == fs.designId }
-            val hull = custom?.hull ?: HullSize.entries.firstOrNull { it.name.equals(fs.designId, true) } ?: HullSize.DESTROYER
-            val hullDef = GameData.SHIP_HULLS.getValue(hull)
+            val hull = hullDef.id
             val baseAtk = custom?.attack ?: (hullDef.defaultSlots * 6)
             val baseDef = custom?.defense ?: (hullDef.defaultSlots * 4)
             defUnits.add(

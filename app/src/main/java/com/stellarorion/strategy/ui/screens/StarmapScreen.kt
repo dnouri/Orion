@@ -706,14 +706,14 @@ private fun SystemInspectorContent(
             interaction?.board?.observation?.fleetCapabilities?.get(FleetId(fleet.id))?.canFightInOrbit == true
         }
     } else {
-        orbiting.any { GameEngine.warshipStrength(it) > 0 }
+        orbiting.any { fleet -> playerEmpire?.let { GameEngine.warshipStrength(fleet, it) > 0 } == true }
     }
     val transportsInOrbit = if (online) {
         orbiting.sumOf { fleet ->
             interaction?.board?.observation?.fleetCapabilities?.get(FleetId(fleet.id))?.troopTransports ?: 0
         }
     } else {
-        orbiting.sumOf { GameEngine.transportCount(it, playerEmpire?.customDesigns ?: emptyList()) }
+        playerEmpire?.let { empire -> orbiting.sumOf { GameEngine.transportCount(it, empire) } } ?: 0
     }
 
     Column(
@@ -863,7 +863,9 @@ private fun SystemInspectorContent(
                             } else {
                                 gameState.fleets.any { f ->
                                     f.empireId == gameState.playerEmpireId && f.originSystemId == system.id && f.targetSystemId == null &&
-                                        f.ships.any { it.designId == "colony_ship" && it.count > 0 }
+                                        f.ships.any { ship ->
+                                            playerEmpire?.let { GameEngine.hullOf(ship.designId, it) == HullSize.COLONY_SHIP } == true && ship.count > 0
+                                        }
                                 }
                             }
                             val guardianClear = !online || system.guardian?.defeated != false

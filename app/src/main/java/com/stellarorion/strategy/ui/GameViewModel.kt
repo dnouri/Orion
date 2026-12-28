@@ -467,7 +467,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         }
         val carrier = state.fleets.firstOrNull { f ->
             f.empireId == player.id && f.originSystemId == systemId && f.targetSystemId == null &&
-                f.ships.any { it.designId == "colony_ship" && it.count > 0 }
+                f.ships.any { GameEngine.hullOf(it.designId, player) == HullSize.COLONY_SHIP && it.count > 0 }
         }
         if (carrier == null) {
             _statusBanner.value = "Requires a colony ship in orbit of ${systemName(systemId)} to colonize."
@@ -492,7 +492,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val updatedFleets = state.fleets.mapNotNull { f ->
             if (f.id != carrier.id) return@mapNotNull f
             val ships = f.ships.mapNotNull { s ->
-                if (s.designId == "colony_ship") {
+                if (GameEngine.hullOf(s.designId, player) == HullSize.COLONY_SHIP) {
                     val remaining = s.count - 1
                     if (remaining > 0) s.copy(count = remaining) else null
                 } else s
@@ -893,10 +893,11 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         sound.playClick()
         if (submitTreaty(targetEmpireId, TreatyIntent.PROPOSE_PEACE)) return
         val state = _gameState.value
+        val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val target = state.empires.firstOrNull { it.id == targetEmpireId } ?: return
         // An empire whose fleets hold the upper hand keeps fighting; otherwise it signs.
-        val aiStrength = GameEngine.empireWarshipStrength(state.fleets, target.id)
-        val ownStrength = GameEngine.empireWarshipStrength(state.fleets, state.playerEmpireId)
+        val aiStrength = GameEngine.empireWarshipStrength(state.fleets, target)
+        val ownStrength = GameEngine.empireWarshipStrength(state.fleets, player)
         if (!target.isPlayer && aiStrength >= ownStrength * 1.25 && Random.nextFloat() >= 0.3f) {
             _statusBanner.value = "${empireName(targetEmpireId)} rejects peace: their fleets hold the upper hand."
             logMessage("Peace offer rejected by ${empireName(targetEmpireId)}.")
@@ -1150,7 +1151,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val res = state.senate.activeResolution ?: return
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val president = state.senate.presidentEmpireId
-        val topMilitaryId = state.empires.maxByOrNull { GameEngine.empireWarshipStrength(state.fleets, it.id) }?.id
+        val topMilitaryId = state.empires.maxByOrNull { GameEngine.empireWarshipStrength(state.fleets, it) }?.id
 
         // Council weight: colonies count; the sitting president counts double.
         var votesFor = res.votesFor
@@ -1222,7 +1223,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val player = state.empires.firstOrNull { it.id == state.playerEmpireId } ?: return
         val enemy = state.empires.firstOrNull { it.id == enemyEmpireId } ?: return
         val hasEscort = state.fleets.any {
-            it.empireId == player.id && it.originSystemId == systemId && it.targetSystemId == null && GameEngine.warshipStrength(it) > 0
+            it.empireId == player.id && it.originSystemId == systemId && it.targetSystemId == null && GameEngine.warshipStrength(it, player) > 0
         }
         if (!hasEscort) {
             sound.playClick()
@@ -1338,7 +1339,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val planet = state.systems.firstOrNull { it.id == systemId }?.planets?.firstOrNull { it.id == planetId } ?: return
         val orbiting = state.fleets.filter { it.empireId == player.id && it.originSystemId == systemId && it.targetSystemId == null }
         // Troops arrive in Troop Invasion Transports; without them there is nothing to land.
-        val transports = orbiting.sumOf { GameEngine.transportCount(it, player.customDesigns) }
+        val transports = orbiting.sumOf { GameEngine.transportCount(it, player) }
         if (transports == 0) {
             sound.playClick()
             _statusBanner.value = "Invasion needs Troop Invasion Transports in orbit (${GameData.TROOPS_PER_TRANSPORT} troops per hull)."
@@ -1354,7 +1355,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             attackerTroops = transports * GameData.TROOPS_PER_TRANSPORT,
             defenderTroops = GameEngine.garrisonTroops(planet),
             shieldRemaining = shieldStrength,
-            bombardmentAvailable = orbiting.any { GameEngine.warshipStrength(it) > 0 },
+            bombardmentAvailable = orbiting.any { GameEngine.warshipStrength(it, player) > 0 },
             transportsCommitted = transports,
             log = listOf("Planetary ground invasion commenced!${if (shieldStrength > 0) " Planetary shields active ($shieldStrength)." else ""}")
         )
@@ -1390,17 +1391,17 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         val inv = _gameState.value.activeInvasion ?: return
         sound.playClick()
         val state = _gameState.value
-        val attacker = state.empires.firstOrNull { it.id == inv.attackerEmpireId }
+        val attacker = state.empires.firstOrNull { it.id == inv.attackerEmpireId } ?: return
         // The transports that carried the troops are spent, win or lose.
         var remaining = inv.transportsCommitted
         val updatedFleets = state.fleets.mapNotNull { f ->
             if (remaining == 0 || f.empireId != inv.attackerEmpireId || f.originSystemId != inv.systemId || f.targetSystemId != null) return@mapNotNull f
-            val spentHere = min(remaining, GameEngine.transportCount(f, attacker?.customDesigns ?: emptyList()))
+            val spentHere = min(remaining, GameEngine.transportCount(f, attacker))
             if (spentHere == 0) return@mapNotNull f
             remaining -= spentHere
             var toRemove = spentHere
             val ships = f.ships.mapNotNull { s ->
-                val isTransport = GameEngine.hullOf(s.designId, attacker?.customDesigns ?: emptyList()) == HullSize.TRANSPORT_SHIP
+                val isTransport = GameEngine.hullOf(s.designId, attacker) == HullSize.TRANSPORT_SHIP
                 if (!isTransport || toRemove == 0) s
                 else {
                     val used = min(toRemove, s.count)

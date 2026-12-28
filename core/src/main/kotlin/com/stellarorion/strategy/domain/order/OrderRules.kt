@@ -431,7 +431,7 @@ object OrderRules {
                 if (planet.owner != null) return RuleResult.Rejected(Reason.UNAVAILABLE)
                 if (sys.guardian != null && !sys.guardian.defeated) return RuleResult.Rejected(Reason.UNAVAILABLE)
                 val carrier = orbiting.firstOrNull { f ->
-                    f.ships.any { GameEngine.hullOf(it.designId, actor.customDesigns) == HullSize.COLONY_SHIP && it.count > 0 }
+                    f.ships.any { GameEngine.hullOf(it.designId, actor) == HullSize.COLONY_SHIP && it.count > 0 }
                 } ?: return RuleResult.Rejected(Reason.UNAVAILABLE)
 
                 val nextSystems = world.systems.map { s ->
@@ -453,7 +453,7 @@ object OrderRules {
                 val nextFleets = world.fleets.mapNotNull { f ->
                     if (f.id != carrier.id) return@mapNotNull f
                     val ships = f.ships.mapNotNull { s ->
-                        if (!consumed && GameEngine.hullOf(s.designId, actor.customDesigns) == HullSize.COLONY_SHIP && s.count > 0) {
+                        if (!consumed && GameEngine.hullOf(s.designId, actor) == HullSize.COLONY_SHIP && s.count > 0) {
                             consumed = true
                             if (s.count > 1) s.copy(count = s.count - 1) else null
                         } else s
@@ -471,15 +471,16 @@ object OrderRules {
                 if (defenderId == actor.id) return RuleResult.Rejected(Reason.UNAVAILABLE)
                 val defender = world.empires.firstOrNull { it.id == defenderId }
                     ?: return RuleResult.Rejected(Reason.UNAVAILABLE)
-                val hasEscort = orbiting.any { combatWarshipStrength(it, actor.customDesigns) > 0 }
+                val hasEscort = orbiting.any { GameEngine.warshipStrength(it, actor) > 0 }
                 if (!hasEscort) return RuleResult.Rejected(Reason.UNAVAILABLE)
 
                 val warWorld = if (GameEngine.isAtWar(actor, defender)) world
                 else updateDiplomacy(world, actor.id, defenderId, DiplomaticStatus.WAR, -100)
                 val combatWorld = warWorld.copy(
                     fleets = warWorld.fleets.mapNotNull { fleet ->
-                        val designs = warWorld.empires.firstOrNull { it.id == fleet.empireId }?.customDesigns.orEmpty()
-                        val warships = fleet.ships.filter { combatHull(it.designId, designs) != null }
+                        val warships = warWorld.empires.firstOrNull { it.id == fleet.empireId }?.let { owner ->
+                            fleet.ships.filter { GameEngine.isWarship(it.designId, owner) }
+                        }.orEmpty()
                         if (warships.isEmpty()) null else fleet.copy(ships = warships)
                     }
                 )
@@ -495,7 +496,7 @@ object OrderRules {
                 if (defenderId == actor.id) return RuleResult.Rejected(Reason.UNAVAILABLE)
                 if (world.empires.none { it.id == defenderId }) return RuleResult.Rejected(Reason.UNAVAILABLE)
                 if (sys.guardian != null && !sys.guardian.defeated) return RuleResult.Rejected(Reason.UNAVAILABLE)
-                val transports = orbiting.sumOf { GameEngine.transportCount(it, actor.customDesigns) }
+                val transports = orbiting.sumOf { GameEngine.transportCount(it, actor) }
                 if (transports <= 0) return RuleResult.Rejected(Reason.UNAVAILABLE)
 
                 val shieldStrength = planet.buildings.sumOf { GameData.BUILDINGS[it]?.outputBonus?.shield ?: 0 }
@@ -507,7 +508,7 @@ object OrderRules {
                     attackerTroops = transports * GameData.TROOPS_PER_TRANSPORT,
                     defenderTroops = GameEngine.garrisonTroops(planet),
                     shieldRemaining = shieldStrength,
-                    bombardmentAvailable = orbiting.any { combatWarshipStrength(it, actor.customDesigns) > 0 },
+                    bombardmentAvailable = orbiting.any { GameEngine.warshipStrength(it, actor) > 0 },
                     transportsCommitted = transports,
                     log = listOf("Planetary ground invasion commenced!")
                 )
@@ -639,8 +640,8 @@ object OrderRules {
             }
             TreatyIntent.PROPOSE_PEACE -> {
                 if (!GameEngine.isAtWar(actor, target)) return RuleResult.Rejected(Reason.UNAVAILABLE)
-                val aiStrength = GameEngine.empireWarshipStrength(world.fleets, target.id)
-                val ownStrength = GameEngine.empireWarshipStrength(world.fleets, actor.id)
+                val aiStrength = GameEngine.empireWarshipStrength(world.fleets, target)
+                val ownStrength = GameEngine.empireWarshipStrength(world.fleets, actor)
                 if (!target.isPlayer && aiStrength >= ownStrength * 1.25 && Random.nextFloat() >= 0.3f) {
                     return RuleResult.Accepted(
                         world,
@@ -777,7 +778,7 @@ object OrderRules {
         if (res.id != resolutionId.value) return RuleResult.Rejected(Reason.UNAVAILABLE)
 
         val president = world.senate.presidentEmpireId
-        val topMilitaryId = world.empires.maxByOrNull { GameEngine.empireWarshipStrength(world.fleets, it.id) }?.id
+        val topMilitaryId = world.empires.maxByOrNull { GameEngine.empireWarshipStrength(world.fleets, it) }?.id
 
         var votesFor = res.votesFor
         var votesAgainst = res.votesAgainst
@@ -893,12 +894,12 @@ object OrderRules {
                     if (remaining == 0 || f.empireId != inv.attackerEmpireId || f.originSystemId != inv.systemId || f.targetSystemId != null) {
                         return@mapNotNull f
                     }
-                    val spentHere = min(remaining, GameEngine.transportCount(f, actor.customDesigns))
+                    val spentHere = min(remaining, GameEngine.transportCount(f, actor))
                     if (spentHere == 0) return@mapNotNull f
                     remaining -= spentHere
                     var toRemove = spentHere
                     val ships = f.ships.mapNotNull { s ->
-                        val isTransport = GameEngine.hullOf(s.designId, actor.customDesigns) == HullSize.TRANSPORT_SHIP
+                        val isTransport = GameEngine.hullOf(s.designId, actor) == HullSize.TRANSPORT_SHIP
                         if (!isTransport || toRemove == 0) s
                         else {
                             val used = min(toRemove, s.count)
@@ -1028,17 +1029,6 @@ object OrderRules {
             }
         )
     }
-
-    internal fun combatWarshipStrength(fleet: Fleet, customDesigns: List<ShipDesign>): Int =
-        fleet.ships.sumOf { stack ->
-            val hull = combatHull(stack.designId, customDesigns)
-            if (hull == null) 0 else hull.defaultSlots * 6 * stack.count
-        }
-
-    private fun combatHull(designId: String, customDesigns: List<ShipDesign>) =
-        GameEngine.hullOf(designId, customDesigns)
-            ?.let(GameData.SHIP_HULLS::get)
-            ?.takeUnless { it.isCivilian }
 
     private fun generateUniqueId(prefix: String, existing: Set<String>): String {
         while (true) {
