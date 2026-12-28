@@ -189,6 +189,7 @@ object SeatViewValidator {
         require((board.actingSeat == null) == (board.terminalResult != null))
         require((board.actingSeat == view.seat) == (view.decision != MyDecision.Waiting))
         board.terminalResult?.checkText()
+        board.winner?.let { require(it in empires && board.terminalResult != null) }
         board.pendingProposal?.let {
             require(view.decision == MyDecision.Strategy && it.turn in 1..board.turn)
             require(it.from != view.me.card.id && it.from in empires)

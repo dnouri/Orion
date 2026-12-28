@@ -245,6 +245,7 @@ data class PublicBoard(
     val actingSeat: Seat?,
     val terminalResult: String?,
     val outcome: CampaignOutcome? = null,
+    val winner: EmpireId? = null,
     val researchMode: ResearchMode,
     val crisisAnnounced: Boolean,
     val senate: SenatePanel,

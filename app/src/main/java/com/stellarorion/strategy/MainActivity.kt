@@ -473,6 +473,9 @@ fun StellarOrionApp(vm: GameViewModel) {
             GameOverDialog(
                 isVictory = gameState.status == GameStateStatus.VICTORY,
                 victoryType = gameState.victoryType,
+                winnerName = board.observation.campaignWinner?.let { winner ->
+                    gameState.empires.firstOrNull { it.id == winner.value }?.name
+                },
                 turn = gameState.turn,
                 onReturnToTitle = { vm.returnToTitle() }
             )

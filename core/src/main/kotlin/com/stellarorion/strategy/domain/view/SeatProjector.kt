@@ -219,11 +219,7 @@ object SeatProjector {
             else -> null
         }
         val terminalResult = when (world.status) {
-            GameStateStatus.VICTORY -> if (outcome == CampaignOutcome.VICTORY) {
-                world.victoryType ?: "Victory"
-            } else {
-                "Campaign ended: ${winningEmpire?.name ?: "another commander"} won"
-            }
+            GameStateStatus.VICTORY -> world.victoryType ?: "Victory"
             GameStateStatus.DEFEAT -> "Defeat"
             else -> null
         }
@@ -233,6 +229,7 @@ object SeatProjector {
             actingSeat = actingSeat,
             terminalResult = terminalResult,
             outcome = outcome,
+            winner = winningEmpire?.id?.let(::EmpireId),
             researchMode = world.settings.researchMode,
             crisisAnnounced = world.crisis.isActive,
             senate = senatePanel,

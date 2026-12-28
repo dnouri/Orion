@@ -1158,6 +1158,7 @@ fun LogArchiveDialog(logs: List<EventLogEntity>, onDismiss: () -> Unit) {
 fun GameOverDialog(
     isVictory: Boolean,
     victoryType: String?,
+    winnerName: String?,
     turn: Int,
     onReturnToTitle: () -> Unit
 ) {
@@ -1174,6 +1175,13 @@ fun GameOverDialog(
                     style = MaterialTheme.typography.headlineMedium,
                     color = if (isVictory) OrionColors.EmeraldSuccess else OrionColors.CrimsonDanger
                 )
+                if (!isVictory && winnerName != null) {
+                    Text(
+                        text = "$winnerName won the campaign.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = OrionColors.TextSecondary
+                    )
+                }
                 Text(
                     text = when {
                         isVictory -> "Your civilization achieved total victory by Turn $turn."

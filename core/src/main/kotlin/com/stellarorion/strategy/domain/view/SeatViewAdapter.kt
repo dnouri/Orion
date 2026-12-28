@@ -28,7 +28,8 @@ data class BoardObservation(
     val currentBiomes: Map<PlanetId, Knowledge<PlanetType>>,
     val fleetCapabilities: Map<FleetId, FleetCapabilities>,
     val sightings: List<FleetSighting>,
-    val fleetArrivalEstimates: Map<FleetId, Int?> = emptyMap()
+    val fleetArrivalEstimates: Map<FleetId, Int?> = emptyMap(),
+    val campaignWinner: EmpireId? = null
 )
 
 data class UiGameBoard(
@@ -145,7 +146,8 @@ fun SeatView.toUiGameBoard(
                 )
             },
             sightings = sightings.toList(),
-            fleetArrivalEstimates = ownFleets.associate { it.id to it.totalTurns }
+            fleetArrivalEstimates = ownFleets.associate { it.id to it.totalTurns },
+            campaignWinner = public.winner
         )
     )
 }

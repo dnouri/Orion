@@ -138,6 +138,7 @@ class SeatViewValidatorTest {
             view.copy(decision = MyDecision.Waiting),
             view.copy(public = view.public.copy(actingSeat = Seat.TWO)),
             view.copy(public = view.public.copy(terminalResult = "Defeat")),
+            view.copy(public = view.public.copy(winner = EmpireId(other))),
             view.copy(public = view.public.copy(pendingProposal = PublicProposal(stranger, TreatyKind.TRADE, 1))),
             view.copy(decision = event.copy(choices = event.choices + event.choices.first())),
             view.copy(decision = decision.copy(winner = stranger)),
