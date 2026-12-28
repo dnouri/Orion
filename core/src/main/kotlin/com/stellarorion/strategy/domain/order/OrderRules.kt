@@ -500,7 +500,8 @@ object OrderRules {
             OrbitOp.LAND -> {
                 val defenderId = planet.owner ?: return RuleResult.Rejected(Reason.UNAVAILABLE)
                 if (defenderId == actor.id) return RuleResult.Rejected(Reason.UNAVAILABLE)
-                if (world.empires.none { it.id == defenderId }) return RuleResult.Rejected(Reason.UNAVAILABLE)
+                val defender = world.empires.firstOrNull { it.id == defenderId } ?: return RuleResult.Rejected(Reason.UNAVAILABLE)
+                if (!GameEngine.isAtWar(actor, defender)) return RuleResult.Rejected(Reason.UNAVAILABLE)
                 if (sys.guardian != null && !sys.guardian.defeated) return RuleResult.Rejected(Reason.UNAVAILABLE)
                 val transports = orbiting.sumOf { GameEngine.transportCount(it, actor) }
                 if (transports <= 0) return RuleResult.Rejected(Reason.UNAVAILABLE)
@@ -662,40 +663,10 @@ object OrderRules {
                     OwnNotice("Peace treaty signed with ${target.name}.")
                 )
             }
-            TreatyIntent.ALLY -> {
-                if (status == DiplomaticStatus.ALLIANCE || GameEngine.isAtWar(actor, target)) {
-                    return RuleResult.Rejected(Reason.UNAVAILABLE)
-                }
-                if (!target.isPlayer && relation < 55) return RuleResult.Rejected(Reason.UNAVAILABLE)
-                RuleResult.Accepted(
-                    updateDiplomacy(world, actor.id, target.id, DiplomaticStatus.ALLIANCE, max(relation, 85)),
-                    OwnNotice("Grand Alliance formed with ${target.name}.")
-                )
-            }
-            TreatyIntent.NON_AGGRESSION -> {
-                if (status == DiplomaticStatus.NON_AGGRESSION || status == DiplomaticStatus.ALLIANCE || GameEngine.isAtWar(actor, target)) {
-                    return RuleResult.Rejected(Reason.UNAVAILABLE)
-                }
-                if (!target.isPlayer && relation < 30) return RuleResult.Rejected(Reason.UNAVAILABLE)
-                RuleResult.Accepted(
-                    updateDiplomacy(world, actor.id, target.id, DiplomaticStatus.NON_AGGRESSION, max(relation, 45)),
-                    OwnNotice("Non-Aggression Pact signed with ${target.name}.")
-                )
-            }
-            TreatyIntent.TRADE -> {
-                if (actor.tradeRoutes.any { it.partnerEmpireId == target.id } || GameEngine.isAtWar(actor, target)) {
-                    return RuleResult.Rejected(Reason.UNAVAILABLE)
-                }
-                if (!target.isPlayer && relation < 25) return RuleResult.Rejected(Reason.UNAVAILABLE)
-                RuleResult.Accepted(signTradeTreaty(world, actor, target), OwnNotice("Trade pact signed with ${target.name} (+35 BC/turn)."))
-            }
-            TreatyIntent.RESEARCH_PACT -> {
-                if (actor.researchPactPartners.contains(target.id) || GameEngine.isAtWar(actor, target)) {
-                    return RuleResult.Rejected(Reason.UNAVAILABLE)
-                }
-                if (!target.isPlayer && relation < 40) return RuleResult.Rejected(Reason.UNAVAILABLE)
-                RuleResult.Accepted(signResearchPact(world, actor, target), OwnNotice("Research pact signed with ${target.name} (+8% RP)."))
-            }
+            TreatyIntent.ALLY -> requestTreaty(world, actor, target, TreatyKind.ALLIANCE, 55)
+            TreatyIntent.NON_AGGRESSION -> requestTreaty(world, actor, target, TreatyKind.NON_AGGRESSION, 30)
+            TreatyIntent.TRADE -> requestTreaty(world, actor, target, TreatyKind.TRADE, 25)
+            TreatyIntent.RESEARCH_PACT -> requestTreaty(world, actor, target, TreatyKind.RESEARCH, 40)
             TreatyIntent.BREAK_TREATY -> {
                 val hadTreaties = actor.tradeRoutes.any { it.partnerEmpireId == target.id } ||
                     actor.researchPactPartners.contains(target.id) ||
@@ -728,7 +699,7 @@ object OrderRules {
             }
             TreatyIntent.ACCEPT_PROPOSAL, TreatyIntent.DECLINE_PROPOSAL -> {
                 val proposal = world.pendingProposal ?: return RuleResult.Rejected(Reason.UNAVAILABLE)
-                if (proposal.fromEmpireId != target.id || proposal.targetEmpireId != actor.id) {
+                if (target.isPlayer || proposal.fromEmpireId != target.id || proposal.targetEmpireId != actor.id) {
                     return RuleResult.Rejected(Reason.UNAVAILABLE)
                 }
                 val cleared = world.copy(pendingProposal = null)
@@ -736,13 +707,43 @@ object OrderRules {
                     val next = updateDiplomacy(cleared, actor.id, target.id, status, relation - 8)
                     return RuleResult.Accepted(next, OwnNotice("${target.name} notes your refusal."))
                 }
-                val mapped = when (proposal.kind) {
-                    TreatyKind.TRADE -> TreatyIntent.TRADE
-                    TreatyKind.RESEARCH -> TreatyIntent.RESEARCH_PACT
-                    TreatyKind.NON_AGGRESSION -> TreatyIntent.NON_AGGRESSION
-                    TreatyKind.ALLIANCE -> TreatyIntent.ALLY
-                }
-                applyTreaty(cleared, actor, target, mapped)
+                signTreaty(cleared, actor, target, proposal.kind)
+            }
+        }
+    }
+
+    private fun requestTreaty(world: GameState, actor: Empire, target: Empire, kind: TreatyKind, minRelation: Int): RuleResult {
+        if (!target.isPlayer && (actor.relations[target.id] ?: 50) < minRelation) return RuleResult.Rejected(Reason.UNAVAILABLE)
+        return signTreaty(world, actor, target, kind)
+    }
+
+    private fun signTreaty(world: GameState, actor: Empire, target: Empire, kind: TreatyKind): RuleResult {
+        val unavailable = RuleResult.Rejected(Reason.UNAVAILABLE)
+        if (GameEngine.isAtWar(actor, target)) return unavailable
+        val relation = actor.relations[target.id] ?: 50
+        val stances = listOf(actor.status[target.id], target.status[actor.id])
+        return when (kind) {
+            TreatyKind.ALLIANCE -> {
+                if (DiplomaticStatus.ALLIANCE in stances) return unavailable
+                RuleResult.Accepted(
+                    updateDiplomacy(world, actor.id, target.id, DiplomaticStatus.ALLIANCE, max(relation, 85)),
+                    OwnNotice("Grand Alliance formed with ${target.name}.")
+                )
+            }
+            TreatyKind.NON_AGGRESSION -> {
+                if (DiplomaticStatus.ALLIANCE in stances || DiplomaticStatus.NON_AGGRESSION in stances) return unavailable
+                RuleResult.Accepted(
+                    updateDiplomacy(world, actor.id, target.id, DiplomaticStatus.NON_AGGRESSION, max(relation, 45)),
+                    OwnNotice("Non-Aggression Pact signed with ${target.name}.")
+                )
+            }
+            TreatyKind.TRADE -> {
+                if (actor.tradeRoutes.any { it.partnerEmpireId == target.id } || target.tradeRoutes.any { it.partnerEmpireId == actor.id }) return unavailable
+                RuleResult.Accepted(signTradeTreaty(world, actor, target), OwnNotice("Trade pact signed with ${target.name} (+35 BC/turn)."))
+            }
+            TreatyKind.RESEARCH -> {
+                if (target.id in actor.researchPactPartners || actor.id in target.researchPactPartners) return unavailable
+                RuleResult.Accepted(signResearchPact(world, actor, target), OwnNotice("Research pact signed with ${target.name} (+8% RP)."))
             }
         }
     }

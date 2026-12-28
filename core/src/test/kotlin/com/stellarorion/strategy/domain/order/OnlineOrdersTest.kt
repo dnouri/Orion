@@ -2,6 +2,8 @@ package com.stellarorion.strategy.domain.order
 
 import com.stellarorion.strategy.domain.engine.GameEngine
 import com.stellarorion.strategy.domain.model.*
+import com.stellarorion.strategy.domain.view.Seat
+import com.stellarorion.strategy.domain.view.SeatProjector
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -142,14 +144,25 @@ class OnlineOrdersTest {
     }
 
     @Test
-    fun landingAgainstAForeignColonyRequiresTransportsButNotWar() {
+    fun landingRequiresBothWarAndTransportsInOrbit() {
         val target = world.systems.first { s -> s.planets.any { it.owner == other } }
         val landing = Order.AtPlanet(PlanetId(target.planets.single().id), OrbitOp.LAND)
         assertEquals(unavailable, OrderRules.apply(world, me, landing))
         val orbit = world.copy(fleets = world.fleets.map {
             if (it.empireId == me) it.copy(originSystemId = target.id, ships = listOf(FleetShip("transport_ship", 2))) else it
         })
-        val launched = orbit.accept(landing)
+        val declareWar = Order.Contact(EmpireId(other), ForeignOp.Treaty(TreatyIntent.DECLARE_WAR))
+        assertEquals(unavailable, OrderRules.apply(orbit, me, landing))
+        assertNull(orbit.activeInvasion)
+        assertEquals(unavailable, OrderRules.apply(world.accept(declareWar), me, landing))
+        val unilateral = orbit.copy(empires = orbit.empires.map {
+            if (it.id == other) it.copy(status = it.status + (me to DiplomaticStatus.WAR)) else it
+        })
+        val view = SeatProjector.project(unilateral, Seat.HOST, mapOf(Seat.HOST to me, Seat.TWO to other), emptyMap())
+        assertEquals(DiplomaticStatus.WAR, view.me.diplomacy.single { it.other.value == other }.status)
+        assertEquals(other, unilateral.accept(landing).activeInvasion?.defenderEmpireId)
+        val launched = orbit.accept(declareWar).accept(landing)
+        assertTrue(GameEngine.isAtWar(launched.empires.single { it.id == me }, launched.empires.single { it.id == other }))
         assertEquals(other, launched.activeInvasion?.defenderEmpireId)
         assertEquals(2, launched.activeInvasion?.transportsCommitted)
     }

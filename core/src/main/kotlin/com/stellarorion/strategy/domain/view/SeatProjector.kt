@@ -1,6 +1,7 @@
 package com.stellarorion.strategy.domain.view
 
 import com.stellarorion.strategy.data.GameData
+import com.stellarorion.strategy.domain.engine.GameEngine
 import com.stellarorion.strategy.domain.engine.SystemVisibility
 import com.stellarorion.strategy.domain.engine.observes
 import com.stellarorion.strategy.domain.model.*
@@ -239,7 +240,7 @@ object SeatProjector {
         val diplomacy = world.empires.filter { it.id != emp.id }.map { other ->
             Relationship(
                 other = EmpireId(other.id),
-                status = emp.status[other.id] ?: DiplomaticStatus.PEACE,
+                status = if (GameEngine.isAtWar(emp, other)) DiplomaticStatus.WAR else emp.status[other.id] ?: DiplomaticStatus.PEACE,
                 score = emp.relations[other.id] ?: 50,
                 trading = emp.tradeRoutes.any { it.partnerEmpireId == other.id },
                 researchPact = emp.researchPactPartners.contains(other.id)

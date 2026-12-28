@@ -10,6 +10,44 @@ import org.junit.Test
 
 class ProposalRecipientTest {
     @Test
+    fun anAddressedOfferNeedsCurrentTreatyEligibilityButNotPermissionToMakeANewOffer() {
+        val base = GameEngine.createNewGame(RaceId.TERRAN, GameSettings(aiCount = 1))
+        val human = base.playerEmpireId
+        val ai = base.empires.single { !it.isPlayer }.id
+        val ready = base.copy(empires = base.empires.map {
+            if (it.id == ai) it.copy(relations = mapOf(human to 95)) else it.copy(relations = mapOf(ai to 0))
+        })
+        val unavailable = RuleResult.Rejected(Reason.UNAVAILABLE)
+        fun order(intent: TreatyIntent) = Order.Contact(EmpireId(ai), ForeignOp.Treaty(intent))
+        val accept = order(TreatyIntent.ACCEPT_PROPOSAL)
+        for ((kind, intent) in listOf(
+            TreatyKind.ALLIANCE to TreatyIntent.ALLY,
+            TreatyKind.NON_AGGRESSION to TreatyIntent.NON_AGGRESSION,
+            TreatyKind.TRADE to TreatyIntent.TRADE,
+            TreatyKind.RESEARCH to TreatyIntent.RESEARCH_PACT
+        )) {
+            assertEquals(unavailable, OrderRules.apply(ready, human, order(intent)))
+            val offer = DiplomaticProposal(ai, kind, ready.turn, targetEmpireId = human)
+            val offered = ready.copy(pendingProposal = offer)
+            val war = (OrderRules.apply(offered, human, order(TreatyIntent.DECLARE_WAR)) as RuleResult.Accepted).next
+            assertEquals(unavailable, OrderRules.apply(war, human, accept))
+
+            val signed = (OrderRules.apply(offered, human, accept) as RuleResult.Accepted).next
+            assertNull(signed.pendingProposal)
+            for (empire in signed.empires) {
+                val partner = if (empire.id == human) ai else human
+                when (kind) {
+                    TreatyKind.ALLIANCE -> assertEquals(DiplomaticStatus.ALLIANCE, empire.status[partner])
+                    TreatyKind.NON_AGGRESSION -> assertEquals(DiplomaticStatus.NON_AGGRESSION, empire.status[partner])
+                    TreatyKind.TRADE -> assertEquals(partner, empire.tradeRoutes.single().partnerEmpireId)
+                    TreatyKind.RESEARCH -> assertEquals(listOf(partner), empire.researchPactPartners)
+                }
+            }
+            assertEquals(unavailable, OrderRules.apply(signed.copy(pendingProposal = offer), human, accept))
+        }
+    }
+
+    @Test
     fun onlyTheAddressedHumanCanSeeAndAnswerAnOfferAndSavesKeepTheOldShape() {
         val base = GameEngine.createNewGame(
             RaceId.TERRAN,
@@ -22,7 +60,7 @@ class ProposalRecipientTest {
             playerEmpireId = recipient,
             activeHumanIndex = 1,
             empires = base.empires.map {
-                if (it.isPlayer) it.copy(relations = it.relations.mapValues { 100 })
+                if (it.isPlayer) it.copy(relations = it.relations.mapValues { 0 })
                 else it.copy(relations = mapOf(host to 0, recipient to 100))
             }
         )

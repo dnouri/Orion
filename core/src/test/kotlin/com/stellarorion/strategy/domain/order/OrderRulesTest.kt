@@ -188,7 +188,32 @@ class OrderRulesTest {
         assertTrue(res is RuleResult.Accepted)
         val afterRes = (res as RuleResult.Accepted).next
         assertEquals(p2, afterRes.playerEmpireId)
-        assertTrue(afterRes.empires.first { it.id == p2 }.researchedTechs.contains("comp_1"))
+        val researcher = afterRes.empires.single { it.id == p2 }
+        assertTrue("comp_1" in researcher.researchedTechs)
+        assertEquals(0, researcher.researchPoints)
+        assertEquals(60, researcher.techProgress["comp_1"])
+        assertNull(researcher.currentTechId)
+        val exclusive = afterRes.copy(
+            settings = afterRes.settings.copy(researchMode = ResearchMode.MOO2_EXCLUSIVE),
+            empires = afterRes.empires.map {
+                if (it.id != p2) it else it.copy(
+                    researchPoints = 103, techProgress = it.techProgress + ("comp_2" to 17),
+                    bonuses = it.bonuses.copy(creativeResearch = false)
+                )
+            }
+        )
+        fun research(id: String) = Order.Empire(EmpireOp.Research(TechId(id)))
+        val funded = (OrderRules.apply(exclusive, p2, research("comp_2")) as RuleResult.Accepted).next
+        val guest = funded.empires.single { it.id == p2 }
+        assertEquals(120, guest.techProgress["comp_2"])
+        assertEquals(0, guest.researchPoints)
+        assertNull(guest.currentTechId)
+        assertTrue("comp_2" in guest.researchedTechs && "comp_2b" in guest.lockedTechIds)
+        for (closed in listOf("comp_2", "comp_2b")) {
+            assertEquals(RuleResult.Rejected(Reason.UNAVAILABLE), OrderRules.apply(funded, p2, research(closed)))
+        }
+        assertEquals(base.empires.filterNot { it.id == p2 }, funded.empires.filterNot { it.id == p2 })
+        assertEquals(p2, funded.playerEmpireId)
 
         val dilemma = GameData.RANDOM_EVENTS.first { it.effectType == RandomEventEffect.CHOICE_DILEMMA }
         val choice = dilemma.choices.first()
@@ -450,7 +475,8 @@ class OrderRulesTest {
             mapOf(com.stellarorion.strategy.domain.view.Seat.HOST to p1), emptyMap()
         )
         assertFalse(civilianView.ownFleets.single { it.id.value == civilianFleet.id }.canFightInOrbit)
-        val landing = OrderRules.apply(civilianWorld, p1, Order.AtPlanet(PlanetId(targetPlanet.id), OrbitOp.LAND))
+        val atWar = (OrderRules.apply(civilianWorld, p1, Order.Contact(EmpireId(p2), ForeignOp.Treaty(TreatyIntent.DECLARE_WAR))) as RuleResult.Accepted).next
+        val landing = OrderRules.apply(atWar, p1, Order.AtPlanet(PlanetId(targetPlanet.id), OrbitOp.LAND))
         assertTrue(landing is RuleResult.Accepted)
         assertEquals(1, (landing as RuleResult.Accepted).next.activeInvasion?.transportsCommitted)
 
