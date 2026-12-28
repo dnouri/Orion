@@ -1,6 +1,7 @@
 package com.stellarorion.strategy.domain.model
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 @Serializable
 enum class GameStateStatus {
@@ -461,7 +462,8 @@ enum class TreatyKind(val title: String) {
 data class DiplomaticProposal(
     val fromEmpireId: String,
     val kind: TreatyKind,
-    val createdTurn: Int
+    val createdTurn: Int,
+    @Transient val targetEmpireId: String? = null
 )
 
 @Serializable

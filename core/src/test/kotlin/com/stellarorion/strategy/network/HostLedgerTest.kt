@@ -1,0 +1,375 @@
+package com.stellarorion.strategy.network
+
+import com.stellarorion.strategy.domain.model.*
+import com.stellarorion.strategy.domain.order.*
+import com.stellarorion.strategy.domain.view.Seat
+import com.stellarorion.strategy.domain.view.SeatView
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Test
+
+class HostLedgerTest {
+
+    @Test
+    fun createNetworkGameAssignsSeatIdsAnonymizesGraphAndPreservesReferences() = runBlocking {
+        HostLedger().use { ledger ->
+            val seatRaces = mapOf(
+                Seat.HOST to RaceId.TERRAN,
+                Seat.TWO to RaceId.PSILON,
+                Seat.THREE to RaceId.DRACONIS
+            )
+            val seatToEmpire = mapOf(
+                Seat.HOST to "seat_emp_host",
+                Seat.TWO to "seat_emp_two",
+                Seat.THREE to "seat_emp_three"
+            )
+            val started = ledger.startGame(
+                seatRaces = seatRaces,
+                settings = GameSettings(galaxySize = GalaxySize.MEDIUM, humanPlayerCount = 1, aiCount = 2, randomEventsEnabled = false),
+                seatToEmpire = seatToEmpire
+            )
+            assertTrue(started is LedgerStartResult.Started)
+            val ok = started as LedgerStartResult.Started
+            assertEquals(seatToEmpire, ok.seatToEmpire)
+
+            val world = ledger.snapshotForLocalSave()!!
+            assertEquals(3, world.settings.humanPlayerCount)
+            assertEquals(3, world.empires.count { it.isPlayer })
+            assertEquals(setOf("seat_emp_host", "seat_emp_two", "seat_emp_three"), world.empires.filter { it.isPlayer }.map { it.id }.toSet())
+            assertEquals(RaceId.PSILON, world.empires.first { it.id == "seat_emp_two" }.race)
+            assertEquals(RaceId.DRACONIS, world.empires.first { it.id == "seat_emp_three" }.race)
+
+            assertTrue(world.systems.none { it.id.startsWith("sys_") })
+            assertTrue(world.systems.flatMap { it.planets }.none { it.id.startsWith("planet_") })
+            assertTrue(world.fleets.none { it.id.contains("emp_player_") })
+
+            val sysIds = world.systems.map { it.id }.toSet()
+            val empIds = world.empires.map { it.id }.toSet()
+            val planetIds = world.systems.flatMap { it.planets }.map { it.id }.toSet()
+            assertTrue(empIds.contains(world.playerEmpireId))
+            for (sys in world.systems) {
+                sys.wormholeTargetId?.let { assertTrue(sysIds.contains(it)) }
+                sys.starbase?.let { assertEquals(sys.id, it.systemId) }
+                for (p in sys.planets) {
+                    assertEquals(sys.id, p.systemId)
+                    p.owner?.let { assertTrue(empIds.contains(it)) }
+                }
+                assertTrue(sys.exploredBy.all { it in empIds })
+                assertTrue(sys.culturalInfluence.keys.all { it in empIds })
+            }
+            for (f in world.fleets) {
+                assertTrue(f.empireId in empIds)
+                assertTrue(f.originSystemId in sysIds)
+                f.targetSystemId?.let { assertTrue(it in sysIds) }
+            }
+            for (emp in world.empires) {
+                assertTrue(emp.relations.keys.all { it in empIds })
+                assertTrue(emp.status.keys.all { it in empIds })
+                for (ldr in emp.leaders) {
+                    if (ldr.role == LeaderRole.GOVERNOR && ldr.assignedTargetId != null) {
+                        assertTrue(ldr.assignedTargetId in planetIds)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun ledgerRejectsStaleDuplicateWrongTurnAndWrongBindingSubmissions() = runBlocking {
+        HostLedger().use { ledger ->
+            val started = ledger.startGame(
+                seatRaces = mapOf(Seat.HOST to RaceId.TERRAN, Seat.TWO to RaceId.KLACKON),
+                settings = GameSettings(galaxySize = GalaxySize.SMALL, aiCount = 1, randomEventsEnabled = false)
+            ) as LedgerStartResult.Started
+            val session = started.sessionGeneration
+            val hostBinding = started.bindings.getValue(Seat.HOST)
+            val twoBinding = started.bindings.getValue(Seat.TWO)
+
+            val accepted = ledger.submit(
+                Seat.HOST, session, hostBinding, seq = 1, basedOnRevision = started.revision,
+                order = Order.Empire(EmpireOp.Tax(TaxPercent.from(25)))
+            )
+            assertTrue(accepted is LedgerSubmitResult.Accepted)
+            val rev1 = (accepted as LedgerSubmitResult.Accepted).revision
+            assertEquals(started.revision + 1, rev1)
+
+            val dup = ledger.submit(
+                Seat.HOST, session, hostBinding, seq = 1, basedOnRevision = rev1,
+                order = Order.Empire(EmpireOp.Tax(TaxPercent.from(30)))
+            )
+            assertEquals(Reason.STALE, (dup as LedgerSubmitResult.Rejected).reason)
+            assertEquals(rev1, ledger.currentRevision())
+
+            val staleRev = ledger.submit(
+                Seat.HOST, session, hostBinding, seq = 2, basedOnRevision = started.revision,
+                order = Order.Empire(EmpireOp.Tax(TaxPercent.from(30)))
+            )
+            assertEquals(Reason.STALE, (staleRev as LedgerSubmitResult.Rejected).reason)
+
+            val wrongSession = ledger.submit(
+                Seat.HOST, session + 99, hostBinding, seq = 2, basedOnRevision = rev1,
+                order = Order.Empire(EmpireOp.Tax(TaxPercent.from(30)))
+            )
+            assertEquals(Reason.STALE, (wrongSession as LedgerSubmitResult.Rejected).reason)
+
+            val wrongTurn = ledger.submit(
+                Seat.TWO, session, twoBinding, seq = 1, basedOnRevision = rev1,
+                order = Order.Empire(EmpireOp.Tax(TaxPercent.from(30)))
+            )
+            assertEquals(Reason.WRONG_PHASE, (wrongTurn as LedgerSubmitResult.Rejected).reason)
+            assertEquals(rev1, ledger.currentRevision())
+
+            val newHostBinding = ledger.bindSeat(Seat.HOST)
+            assertNotEquals(hostBinding, newHostBinding)
+            val oldBindingSubmit = ledger.submit(
+                Seat.HOST, session, hostBinding, seq = 2, basedOnRevision = rev1,
+                order = Order.Empire(EmpireOp.Tax(TaxPercent.from(30)))
+            )
+            assertEquals(Reason.STALE, (oldBindingSubmit as LedgerSubmitResult.Rejected).reason)
+        }
+    }
+
+    @Test
+    fun viewBudgetFailurePreventsCommitAndMutation() = runBlocking {
+        HostLedger(maxViewBytes = 128).use { tinyLedger ->
+            val failed = tinyLedger.startGame(
+                seatRaces = mapOf(Seat.HOST to RaceId.TERRAN, Seat.TWO to RaceId.PSILON),
+                settings = GameSettings(galaxySize = GalaxySize.SMALL, aiCount = 1)
+            )
+            assertTrue(failed is LedgerStartResult.Failed)
+            assertEquals(Reason.LIMIT, (failed as LedgerStartResult.Failed).reason)
+            assertNull(tinyLedger.snapshotForLocalSave())
+        }
+
+        HostLedger(maxViewBytes = 64 * 1024).use { ledger ->
+            val started = ledger.startGame(
+                seatRaces = mapOf(Seat.HOST to RaceId.TERRAN),
+                settings = GameSettings(galaxySize = GalaxySize.SMALL, aiCount = 1, randomEventsEnabled = false)
+            ) as LedgerStartResult.Started
+            val baselineSize = rejectionSize(started.views.getValue(Seat.HOST))
+            HostLedger(maxViewBytes = baselineSize + 20).use { tightLedger ->
+                val w = ledger.snapshotForLocalSave()!!
+                val s2 = tightLedger.startFromWorld(w, started.seatToEmpire) as LedgerStartResult.Started
+                val beforeWorld = tightLedger.snapshotForLocalSave()!!
+                val spec = BlueprintSpec.from(
+                    DisplayName.parse("VeryLongBlueprintNameThatPushesBudget"),
+                    HullSize.CRUISER,
+                    listOf(ComponentId("engine_nuclear"), ComponentId("armor_titanium"), ComponentId("weapon_laser"))
+                )
+                assertNotNull(Shipyard.quote(spec, emptySet()))
+                val res = tightLedger.submit(
+                    Seat.HOST, s2.sessionGeneration, s2.bindings.getValue(Seat.HOST),
+                    seq = 1, basedOnRevision = s2.revision,
+                    order = Order.Empire(EmpireOp.Blueprint(spec))
+                )
+                assertTrue(res is LedgerSubmitResult.Rejected)
+                assertEquals(Reason.LIMIT, (res as LedgerSubmitResult.Rejected).reason)
+                assertEquals(s2.revision, tightLedger.currentRevision())
+                assertEquals(beforeWorld, tightLedger.snapshotForLocalSave())
+            }
+        }
+    }
+
+    private fun rejectionSize(view: SeatView) = TableWire.host(
+        HostFrame.Reply(Long.MAX_VALUE, WireResult.Rejected(1, Reason.INSUFFICIENT), 1, view)
+    ).body.size
+
+    @Test
+    fun onlineSetupBoundsSettingsAndHostCustomFactionBeforeCreatingAWorld() = runBlocking {
+        HostLedger().use { ledger ->
+            val seats = mapOf(Seat.HOST to RaceId.CUSTOM, Seat.TWO to RaceId.TERRAN)
+            val faction = CustomRaceConfig()
+            val settings = GameSettings(aiCount = 4, maxTurnsScoreLimit = 80, customRace = faction)
+            val started = ledger.startGame(seats, settings) as LedgerStartResult.Started
+            val before = ledger.snapshotForLocalSave()
+            for (bad in listOf(
+                settings.copy(aiCount = 5), settings.copy(maxTurnsScoreLimit = 81),
+                settings.copy(subspeciesId = "x".repeat(65)),
+                settings.copy(customRace = faction.copy(name = "星".repeat(48))),
+                settings.copy(customRace = faction.copy(id = "a".repeat(65))),
+                settings.copy(customRace = faction.copy(leader = "x".repeat(1024))),
+                settings.copy(customRace = faction.copy(adjective = "x".repeat(1024))),
+                settings.copy(customRace = faction.copy(selectedTraitIds = List(1024) { "trait_genius" })),
+                settings.copy(customRace = faction.copy(selectedTraitIds = listOf("x".repeat(1024))))
+            )) {
+                assertTrue(ledger.startGame(seats, bad) is LedgerStartResult.Failed)
+            }
+            val oversize = faction.copy(name = "x".repeat(1024))
+            assertTrue(ledger.startGame(seats, settings, customRace = oversize) is LedgerStartResult.Failed)
+            assertEquals(before, ledger.snapshotForLocalSave())
+            assertEquals(started.sessionGeneration, ledger.currentSessionGeneration())
+        }
+    }
+
+    @Test
+    fun aFleetDispatchReplyDoesNotNameAnUnsurveyedDestination() = runBlocking {
+        val seats = mapOf(Seat.HOST to RaceId.TERRAN, Seat.TWO to RaceId.PSILON)
+        val mapping = HostLedger.defaultEmpireIds(seats.keys)
+        val base = HostLedger.createNetworkGame(seats, GameSettings(aiCount = 0))
+        val guest = mapping.getValue(Seat.TWO)
+        val fleet = base.fleets.single { it.empireId == guest }
+        val target = base.systems.first { it.planets.all { p -> p.owner == null } }
+        val secret = "SECRET_UNCHARTED_NAME"
+        val world = base.copy(
+            playerEmpireId = guest,
+            activeHumanIndex = 1,
+            systems = base.systems.map { system ->
+                when (system.id) {
+                    target.id -> system.copy(name = secret, exploredBy = emptyList(), x = 0.9f, y = 0.9f)
+                    fleet.originSystemId -> system.copy(x = 0.1f, y = 0.1f, wormholeTargetId = target.id)
+                    else -> system
+                }
+            }
+        )
+        HostLedger().use { ledger ->
+            val start = ledger.startFromWorld(world, mapping) as LedgerStartResult.Started
+            val order = Order.Fleet(FleetId(fleet.id), FleetOp.Send(BeaconId(target.id)))
+            val result = ledger.submit(Seat.TWO, start.sessionGeneration, start.bindings.getValue(Seat.TWO), 1, 1, order)
+                as LedgerSubmitResult.Accepted
+            val view = result.views.getValue(Seat.TWO)
+            assertEquals(target.id, view.ownFleets.single().to?.value)
+            assertTrue(view.surveys.none { it.at.value == target.id })
+            val reply = HostFrame.Reply(result.seq, WireResult.Accepted(result.revision, result.notice), result.revision, view)
+            assertFalse(TableWire.host(reply).body.decodeToString().contains(secret))
+            assertArrayEquals(TableWire.host(HostFrame.Position(result.revision, view)).body, result.encodedViews.getValue(Seat.TWO))
+        }
+    }
+
+    @Test
+    fun aReplyLargerThanThePositionCannotCommitOrSpendItsSequence() = runBlocking {
+        val seats = mapOf(Seat.HOST to RaceId.TERRAN)
+        val mapping = HostLedger.defaultEmpireIds(seats.keys)
+        val world = HostLedger.createNetworkGame(seats, GameSettings(aiCount = 0))
+        val order = Order.Empire(EmpireOp.Government(GovernmentType.TECHNOCRACY))
+        val seq = Long.MAX_VALUE
+        val limit = HostLedger().use { reference ->
+            val start = reference.startFromWorld(world, mapping) as LedgerStartResult.Started
+            val next = reference.submit(Seat.HOST, start.sessionGeneration, 1, seq, 1, order) as LedgerSubmitResult.Accepted
+            val view = next.views.getValue(Seat.HOST)
+            val reply = HostFrame.Reply(seq, WireResult.Accepted(2, next.notice), 2, view)
+            val budget = TableWire.host(reply).body.size - 1
+            assertTrue(rejectionSize(start.views.getValue(Seat.HOST)) <= budget)
+            assertTrue(rejectionSize(view) <= budget)
+            assertTrue(TableWire.host(HostFrame.Position(2, view)).body.size <= budget)
+            budget
+        }
+        HostLedger(maxViewBytes = limit).use { ledger ->
+            val start = ledger.startFromWorld(world, mapping) as LedgerStartResult.Started
+            val result = ledger.submit(Seat.HOST, start.sessionGeneration, 1, seq, 1, order)
+            assertEquals(LedgerSubmitResult.Rejected(Reason.LIMIT, 1, seq), result)
+            assertEquals(1L, ledger.currentRevision())
+            assertEquals(world, ledger.snapshotForLocalSave())
+            assertEquals(start.views, ledger.currentViews())
+            val retry = ledger.submit(Seat.HOST, start.sessionGeneration, 1, seq, 1, Order.Empire(EmpireOp.Tax(TaxPercent.from(0))))
+            assertTrue(retry is LedgerSubmitResult.Accepted)
+        }
+    }
+
+    @Test
+    fun aRetryMustStillFitAfterAnotherSeatsMoveGrowsTheOriginalPlayersView() = runBlocking {
+        val seats = mapOf(Seat.HOST to RaceId.TERRAN, Seat.TWO to RaceId.PSILON, Seat.THREE to RaceId.KLACKON)
+        val mapping = HostLedger.defaultEmpireIds(seats.keys)
+        val guest = mapping.getValue(Seat.TWO)
+        val game = HostLedger.createNetworkGame(seats, GameSettings(aiCount = 0, enableFogOfWar = false))
+        val world = game.copy(
+            playerEmpireId = guest,
+            activeHumanIndex = 1,
+            empires = game.empires.map { empire ->
+                if (empire.id != guest) empire else empire.copy(customDesigns = List(8) {
+                    ShipDesign("design_$it", guest, "Scout $it", HullSize.SCOUT, listOf("engine_nuclear"), 0, 0, 35, 2, 50)
+                })
+            }
+        )
+        val trade = Order.Contact(EmpireId(guest), ForeignOp.Treaty(TreatyIntent.TRADE))
+        suspend fun handoff(ledger: HostLedger): LedgerSubmitResult.Accepted {
+            val start = ledger.startFromWorld(world, mapping) as LedgerStartResult.Started
+            return ledger.submit(Seat.TWO, start.sessionGeneration, 1, Long.MAX_VALUE, 1, Order.EndStrategyTurn)
+                as LedgerSubmitResult.Accepted
+        }
+        val limit = HostLedger().use { ledger ->
+            val first = handoff(ledger)
+            val next = ledger.submit(Seat.THREE, 1, 1, 1, 2, trade) as LedgerSubmitResult.Accepted
+            val latest = next.views.getValue(Seat.TWO)
+            val replay = HostFrame.Reply(first.seq, WireResult.Accepted(first.revision, first.notice), next.revision, latest)
+            val budget = TableWire.host(replay).body.size - 1
+            assertTrue(rejectionSize(latest) <= budget)
+            assertTrue(next.encodedViews.values.all { it.size <= budget })
+            budget
+        }
+        HostLedger(limit).use { ledger ->
+            val first = handoff(ledger)
+            val result = ledger.submit(Seat.THREE, 1, 1, 1, 2, trade)
+            assertEquals(LedgerSubmitResult.Rejected(Reason.LIMIT, 2, 1), result)
+            assertEquals(first.views, ledger.currentViews())
+        }
+    }
+
+    @Test
+    fun invalidGuestProjectionDoesNotReplaceAnySeatOrItsWorld() = runBlocking {
+        HostLedger().use { ledger ->
+            val seats = mapOf(Seat.HOST to RaceId.TERRAN, Seat.TWO to RaceId.PSILON)
+            val start = ledger.startGame(seats, GameSettings()) as LedgerStartResult.Started
+            val before = ledger.snapshotForLocalSave()!!
+            val guest = start.seatToEmpire.getValue(Seat.TWO)
+            val malformed = before.copy(fleets = before.fleets + before.fleets.single { it.empireId == guest })
+            assertTrue(ledger.startFromWorld(malformed, start.seatToEmpire) is LedgerStartResult.Failed)
+            assertEquals(start.sessionGeneration, ledger.currentSessionGeneration())
+            assertEquals(before, ledger.snapshotForLocalSave())
+            assertEquals(start.views, ledger.currentViews())
+        }
+    }
+
+    @Test
+    fun maximumRealisticViewFitsUnderDefaultUncompressedBudget() = runBlocking {
+        HostLedger().use { ledger ->
+            val started = ledger.startGame(
+                seatRaces = mapOf(
+                    Seat.HOST to RaceId.TERRAN,
+                    Seat.TWO to RaceId.MECHANOID,
+                    Seat.THREE to RaceId.PSILON,
+                    Seat.FOUR to RaceId.DRACONIS
+                ),
+                settings = GameSettings(
+                    galaxySize = GalaxySize.MASSIVE,
+                    aiCount = 4,
+                    randomEventsEnabled = false,
+                    enableCrisis = false
+                )
+            ) as LedgerStartResult.Started
+
+            val base = ledger.snapshotForLocalSave()!!
+            val hostId = started.seatToEmpire.getValue(Seat.HOST)
+            val richWorld = base.copy(
+                systems = base.systems.mapIndexed { idx, sys ->
+                    sys.copy(
+                        exploredBy = base.empires.map { it.id },
+                        planets = sys.planets.mapIndexed { pIdx, p ->
+                            if (idx < 8 && pIdx == 0) {
+                                p.copy(
+                                    owner = hostId,
+                                    pops = List(10) { i -> PopUnit("pop_l_${idx}_$i", RaceId.TERRAN, PopJob.entries[i % 4], 85) },
+                                    buildings = listOf(BuildingType.FACTORY, BuildingType.RESEARCH_LAB, BuildingType.ORBITAL_SHIPYARD, BuildingType.TRADE_EXCHANGE),
+                                    currentBuild = BuildQueueItem(BuildItemType.BUILDING, BuildingType.PLANETARY_SHIELD.name, 10, 230),
+                                    buildQueue = List(3) { BuildQueueItem(BuildItemType.SHIP, "destroyer", 0, 90) }
+                                )
+                            } else p
+                        }
+                    )
+                },
+                empires = base.empires.map { emp ->
+                    if (emp.id != hostId) emp else emp.copy(
+                        researchedTechs = listOf("comp_1", "comp_2", "const_1", "const_2", "field_1", "planet_1", "prop_1", "prop_2", "weap_1", "weap_2"),
+                        customDesigns = (1..6).map { i ->
+                            ShipDesign("des_$i", hostId, "Cruiser Mk-$i", HullSize.CRUISER, listOf("engine_nuclear", "armor_titanium", "weapon_laser"), 18, 30, 190, 2, 220)
+                        }
+                    )
+                }
+            )
+            val loaded = ledger.startFromWorld(richWorld, started.seatToEmpire)
+            assertTrue("Realistic late-game view must fit within default uncompressed budget", loaded is LedgerStartResult.Started)
+            val maxBytes = (loaded as LedgerStartResult.Started).encodedViews.values.maxOf { it.size }
+            println("MAX_REALISTIC_VIEW_BYTES=$maxBytes / ${HostLedger.DEFAULT_MAX_VIEW_BYTES}")
+            assertTrue("Expected max view <= ${HostLedger.DEFAULT_MAX_VIEW_BYTES}, got $maxBytes", maxBytes <= HostLedger.DEFAULT_MAX_VIEW_BYTES)
+        }
+    }
+}

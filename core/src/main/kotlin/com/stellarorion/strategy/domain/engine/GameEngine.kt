@@ -1391,13 +1391,16 @@ object GameEngine {
                         val myResearch = emp.researchPactPartners.contains(human.id)
                         val offerKind = when {
                             stance != DiplomaticStatus.ALLIANCE && rel >= 75 && Random.nextFloat() < 0.10f -> TreatyKind.ALLIANCE
-                            stance != DiplomaticStatus.NON_AGGRESSION && rel >= 55 && Random.nextFloat() < 0.15f -> TreatyKind.NON_AGGRESSION
+                            stance != DiplomaticStatus.ALLIANCE && stance != DiplomaticStatus.NON_AGGRESSION &&
+                                rel >= 55 && Random.nextFloat() < 0.15f -> TreatyKind.NON_AGGRESSION
                             !theirTrade && rel >= 45 && Random.nextFloat() < 0.15f -> TreatyKind.TRADE
                             !myResearch && rel >= 40 && Random.nextFloat() < 0.15f -> TreatyKind.RESEARCH
                             else -> null
                         }
                         if (offerKind != null) {
-                            proposal = DiplomaticProposal(fromEmpireId = emp.id, kind = offerKind, createdTurn = turnNum)
+                            proposal = DiplomaticProposal(
+                                fromEmpireId = emp.id, kind = offerKind, createdTurn = turnNum, targetEmpireId = human.id
+                            )
                             logs.add("Turn $turnNum [DIPLOMACY]: ${emp.name} proposes a ${offerKind.title}!")
                         }
                     }
