@@ -1,177 +1,124 @@
 package com.stellarorion.strategy.server
 
-import com.stellarorion.strategy.network.NetEnvelope
-import com.stellarorion.strategy.network.NetLobbySnapshot
-import com.stellarorion.strategy.network.NetMsgType
-import com.stellarorion.strategy.network.NetPlayerInfo
-import com.stellarorion.strategy.network.NetRoomJoin
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.PrintWriter
-import java.net.ServerSocket
-import java.net.Socket
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
-import kotlin.concurrent.thread
-
-private val json = Json {
-    ignoreUnknownKeys = true
-    encodeDefaults = true
-}
-
-data class ClientSession(
-    val id: String,
-    val socket: Socket,
-    val writer: PrintWriter,
-    var info: NetPlayerInfo,
-    var roomCode: String? = null
-)
-
-/** A named room: first joiner becomes host, members receive each other's envelopes. */
-class RelayRoom(val code: String) {
-    val members = ConcurrentHashMap<String, ClientSession>()
-    @Volatile var hostId: String = ""
-
-    fun snapshot(): NetLobbySnapshot {
-        val host = members[hostId]?.info
-        return NetLobbySnapshot(
-            roomName = "Relay Room $code",
-            players = members.values.map { it.info },
-            hostIp = host?.playerId ?: "",
-            port = 49490
-        )
-    }
-}
+import com.stellarorion.strategy.network.relay.RelayServer
+import com.stellarorion.strategy.network.transport.Preface
+import com.stellarorion.strategy.network.transport.TlsIdentity
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.nio.channels.Channels
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.WRITE
+import java.nio.file.attribute.PosixFilePermissions
+import java.security.SecureRandom
+import java.util.HexFormat
+import java.util.concurrent.CountDownLatch
 
 fun main(args: Array<String>) {
-    val port = args.firstOrNull()?.toIntOrNull() ?: 49490
-    val server = ServerSocket(port)
-    val sessions = ConcurrentHashMap<String, ClientSession>()
-    val rooms = ConcurrentHashMap<String, RelayRoom>()
-    println("==================================================")
-    println(" STELLAR ORION 4X DEDICATED RELAY SERVER (TCP)")
-    println(" Listening on 0.0.0.0:$port (Android/Linux/Win)")
-    println(" Room-based routing + turn-token propagation")
-    println("==================================================")
-
-    fun roomOf(session: ClientSession): RelayRoom? = session.roomCode?.let { rooms[it] }
-
-    fun sendTo(session: ClientSession, envelope: NetEnvelope) {
-        runCatching {
-            synchronized(session.writer) {
-                session.writer.println(json.encodeToString(envelope))
-                session.writer.flush()
-            }
-        }
+    val options = parseOptions(args)
+    if ("--version" in options) {
+        println("Orion relay protocol ${Preface.MAJOR}")
+        return
     }
-
-    fun broadcastRoom(room: RelayRoom, envelope: NetEnvelope, excludeId: String? = null) {
-        room.members.values.forEach { member ->
-            if (member.id != excludeId) sendTo(member, envelope)
-        }
+    val keyStore = Path.of(requireNotNull(options["--keystore"]) { "Specify --keystore PATH" })
+    val creatorKey = Path.of(requireNotNull(options["--creator-key"]) { "Specify --creator-key PATH" })
+    require(keyStore.toAbsolutePath().normalize() != creatorKey.toAbsolutePath().normalize()) {
+        "Use separate files for --keystore and --creator-key"
     }
-
-    fun broadcastRoomLobby(room: RelayRoom) {
-        val env = NetEnvelope(NetMsgType.LOBBY_STATE, payload = json.encodeToString(room.snapshot()))
-        broadcastRoom(room, env)
-        println("[room ${room.code}] lobby: ${room.members.size} players, host=${room.hostId}")
-    }
-
-    fun promoteHostIfNeeded(room: RelayRoom) {
-        if (room.members.isEmpty()) {
-            rooms.remove(room.code)
-            println("[room ${room.code}] dissolved (empty)")
+    val passwordVariable = options["--password-env"] ?: "ORION_RELAY_PASSWORD"
+    val password = System.getenv(passwordVariable)?.toCharArray()
+        ?: throw IllegalArgumentException("Set $passwordVariable to the relay key-store password")
+    val identity = try {
+        if ("--init" in options) {
+            initialize(keyStore, creatorKey, password)
             return
         }
-        if (room.members[room.hostId] == null) {
-            val next = room.members.values.firstOrNull()
-            room.hostId = next?.id ?: ""
-            println("[room ${room.code}] host promoted -> ${room.hostId}")
-        }
-        broadcastRoomLobby(room)
+        Files.newInputStream(keyStore).use { TlsIdentity.readPkcs12(it, password) }
+    } finally {
+        password.fill('\u0000')
     }
+    val port = (options["--port"] ?: "49490").toIntOrNull()
+    require(port != null && port in 0..65535) { "Expected --port between 0 and 65535" }
+    val bind = InetSocketAddress(requireNotNull(options["--bind"]) { "Specify --bind ADDRESS" }, port)
+    val credential = readCreatorKey(creatorKey)
+    val relay = try {
+        RelayServer(identity, bind, creatorCredential = credential)
+    } finally {
+        credential.fill(0)
+    }
+    Runtime.getRuntime().addShutdownHook(Thread { relay.close() })
+    relay.start()
+    println("Orion trusted relay listening on ${relay.boundAddress}")
+    println("Relay certificate SHA-256: ${identity.pin.hex()}")
+    println("TLS terminates at this relay. Routed game traffic is readable here.")
+    CountDownLatch(1).await()
+}
 
-    while (true) {
-        val client = server.accept()
-        val sid = "peer_${UUID.randomUUID().toString().take(6)}"
-        thread(isDaemon = true) {
-            val writer = PrintWriter(client.getOutputStream(), true)
-            val reader = BufferedReader(InputStreamReader(client.getInputStream()))
-            val session = ClientSession(sid, client, writer, NetPlayerInfo(sid, "Commander-$sid"))
-            sessions[sid] = session
-            println("[+] Connected: ${client.inetAddress.hostAddress} ($sid)")
-            try {
-                while (true) {
-                    val line = reader.readLine() ?: break
-                    val env = runCatching { json.decodeFromString<NetEnvelope>(line) }.getOrNull() ?: continue
-                    when (env.type) {
-                        NetMsgType.HELLO -> {
-                            val info = runCatching { json.decodeFromString<NetPlayerInfo>(env.payload) }.getOrNull()
-                            if (info != null) {
-                                session.info = info.copy(playerId = sid)
-                            }
-                            roomOf(session)?.let { broadcastRoomLobby(it) }
-                        }
-                        NetMsgType.RELAY_JOIN -> {
-                            val join = runCatching { json.decodeFromString<NetRoomJoin>(env.payload) }.getOrNull()
-                            if (join == null) {
-                                sendTo(session, NetEnvelope(NetMsgType.ERROR, payload = "Malformed RELAY_JOIN"))
-                                continue
-                            }
-                            val code = join.roomCode.trim().uppercase().ifBlank { "LOBBY" }
-                            val room = rooms.getOrPut(code) { RelayRoom(code) }
-                            session.info = join.player.copy(playerId = sid)
-                            session.roomCode = code
-                            val isHost = room.members.isEmpty()
-                            room.members[sid] = session
-                            if (isHost) room.hostId = sid
-                            println("[room $code] ${session.info.name} joined as ${if (isHost) "HOST" else "guest"} ($sid)")
-                            sendTo(
-                                session,
-                                NetEnvelope(
-                                    NetMsgType.LOBBY_STATE,
-                                    senderId = "relay",
-                                    activePlayerId = room.hostId,
-                                    payload = json.encodeToString(room.snapshot())
-                                )
-                            )
-                            broadcastRoomLobby(room)
-                        }
-                        NetMsgType.CHAT -> {
-                            val room = roomOf(session) ?: continue
-                            broadcastRoom(room, env.copy(senderId = sid))
-                        }
-                        NetMsgType.START_CAMPAIGN, NetMsgType.TURN_COMMIT, NetMsgType.STATE_SYNC -> {
-                            val room = roomOf(session) ?: continue
-                            // Only the host or the current turn-token holder may commit state.
-                            val mayCommit = env.senderId == room.hostId ||
-                                (env.activePlayerId.isNotBlank() && env.senderId == env.activePlayerId)
-                            if (!mayCommit) {
-                                sendTo(
-                                    session,
-                                    NetEnvelope(NetMsgType.ERROR, payload = "Turn token held by ${room.hostId}")
-                                )
-                                continue
-                            }
-                            broadcastRoom(room, env.copy(senderId = sid), excludeId = sid)
-                        }
-                        NetMsgType.ERROR -> {}
-                        NetMsgType.LOBBY_STATE -> {}
-                    }
-                }
-            } catch (_: Exception) {
-            } finally {
-                sessions.remove(sid)
-                val room = roomOf(session)
-                if (room != null) {
-                    room.members.remove(sid)
-                    promoteHostIfNeeded(room)
-                }
-                runCatching { client.close() }
-                println("[-] Disconnected: $sid")
+private fun parseOptions(args: Array<String>): Map<String, String> {
+    val options = mutableMapOf<String, String>()
+    val input = args.iterator()
+    while (input.hasNext()) {
+        val option = input.next()
+        val value = when (option) {
+            "--init", "--version" -> ""
+            "--keystore", "--creator-key", "--password-env", "--bind", "--port" -> {
+                val next = if (input.hasNext()) input.next() else ""
+                require(next.isNotBlank() && !next.startsWith("--")) { "Missing value for $option" }
+                next
+            }
+            else -> throw IllegalArgumentException(
+                "Use --version or --keystore PATH --creator-key PATH [--password-env NAME] " +
+                    "with either --init or --bind ADDRESS [--port PORT]"
+            )
+        }
+        require(options.put(option, value) == null) { "Duplicate option $option" }
+    }
+    return options
+}
+
+private fun initialize(keyStore: Path, creatorKey: Path, password: CharArray) {
+    val identity = TlsIdentity.generate(validityDays = 3650)
+    val credential = ByteArray(32).also(SecureRandom()::nextBytes)
+    try {
+        writePrivate(keyStore) { store ->
+            identity.writePkcs12(store, password)
+            writePrivate(creatorKey) { key ->
+                key.write(HexFormat.of().formatHex(credential).toByteArray(Charsets.US_ASCII))
             }
         }
+    } finally {
+        credential.fill(0)
     }
+    println("Created an owner-only PKCS12 key store and a separate owner-only creator key (64 hex digits).")
+    println("Relay certificate SHA-256: ${identity.pin.hex()}")
+    println("Give the fingerprint and creator key privately to trusted hosts. Never include the creator key in invitations.")
+    println("TLS terminates at this relay. Routed game traffic is readable here.")
+}
+
+private fun writePrivate(path: Path, write: (OutputStream) -> Unit) {
+    path.parent?.let { Files.createDirectories(it) }
+    val permissions = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+    val channel = try {
+        Files.newByteChannel(path, setOf(CREATE_NEW, WRITE), permissions)
+    } catch (_: UnsupportedOperationException) {
+        Files.newByteChannel(path, setOf(CREATE_NEW, WRITE))
+    }
+    try {
+        Channels.newOutputStream(channel).use(write)
+    } catch (failure: Exception) {
+        Files.deleteIfExists(path)
+        throw failure
+    }
+    val file = path.toFile()
+    file.setReadable(false, false)
+    file.setReadable(true, true)
+    file.setWritable(false, false)
+    file.setWritable(true, true)
+}
+
+private fun readCreatorKey(path: Path): ByteArray {
+    val text = Files.newInputStream(path).use { it.readNBytes(67) }.toString(Charsets.US_ASCII)
+    require(text.matches(Regex("[0-9a-fA-F]{64}(\\r?\\n)?"))) { "Expected 64 hex digits in --creator-key file" }
+    return HexFormat.of().parseHex(text, 0, 64)
 }
