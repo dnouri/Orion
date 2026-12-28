@@ -48,8 +48,6 @@ object GameEngine {
             ?.let(GameData.SHIP_HULLS::get)
             ?.takeUnless { it.isCivilian }
 
-    fun isWarship(designId: String, empire: Empire): Boolean = combatHull(designId, empire) != null
-
     /** Combat value of the warships in a fleet; civilians and unknown designs count as zero. */
     fun warshipStrength(fleet: Fleet, empire: Empire): Int = fleet.ships.sumOf { ship ->
         (combatHull(ship.designId, empire)?.defaultSlots ?: 0) * 6 * ship.count
@@ -999,14 +997,15 @@ object GameEngine {
                 }
 
                 // Only war lets a fleet open fire on sight; at peace rival fleets share a system.
-                val hostileFleet = fleets.firstOrNull {
+                val hostiles = fleets.filter {
                     it.originSystemId == targetSys.id && it.targetSystemId == null &&
                         it.empireId != activeFleet.empireId && atWarWith(activeFleet.empireId, it.empireId)
                 }
+                val armedDefender = hostiles.firstOrNull { warshipStrength(it, empireById.getValue(it.empireId)) > 0 }
                 val hostilePlanetOwner = targetSys.planets.firstNotNullOfOrNull { p ->
                     p.owner?.takeIf { it != activeFleet.empireId && atWarWith(activeFleet.empireId, it) }
                 }
-                val enemyOwner = hostileFleet?.empireId ?: hostilePlanetOwner
+                val enemyOwner = armedDefender?.empireId ?: hostiles.firstOrNull()?.empireId ?: hostilePlanetOwner
                 val arrivedWithEscorts = warshipStrength(activeFleet, fleetEmpire) > 0
                 if (enemyOwner != null && combatTriggeredSystem == null && arrivedWithEscorts) {
                     combatTriggeredSystem = targetSys
@@ -1015,9 +1014,8 @@ object GameEngine {
                 }
                 logs.add("Turn $nextTurn: Fleet arrived at ${targetSys.name}.")
                 summary.add("Fleet arrived at ${targetSys.name}")
-                if (hostileFleet != null && !arrivedWithEscorts && warshipStrength(hostileFleet, empireById.getValue(hostileFleet.empireId)) > 0) {
-                    // Unarmed ships that jump into a hostile battle fleet are lost with all hands.
-                    val hostileName = empireById[hostileFleet.empireId]?.name ?: "hostile fleet"
+                if (armedDefender != null && !arrivedWithEscorts) {
+                    val hostileName = empireById.getValue(armedDefender.empireId).name
                     logs.add("Turn $nextTurn: Unarmed fleet destroyed at ${targetSys.name} by the $hostileName.")
                     summary.add("Fleet lost: unarmed ships destroyed at ${targetSys.name} by $hostileName")
                     null
@@ -1668,21 +1666,21 @@ object GameEngine {
         systemId: String,
         attackerId: String,
         defenderId: String,
-        gameState: GameState? = null
+        gameState: GameState
     ): CombatState? {
-        val atkEmp = gameState?.empires?.firstOrNull { it.id == attackerId } ?: return null
-        val defEmp = gameState?.empires?.firstOrNull { it.id == defenderId }
-        val atkFleet = gameState?.fleets?.firstOrNull { it.empireId == attackerId && it.originSystemId == systemId && it.targetSystemId == null }
-        val defFleet = gameState?.fleets?.firstOrNull { it.empireId == defenderId && it.originSystemId == systemId && it.targetSystemId == null }
-        val sys = gameState?.systems?.firstOrNull { it.id == systemId }
-        val isNebula = sys?.nebula == true
-        val rawAtkShips = atkFleet?.ships.orEmpty().mapNotNull { ship ->
-            combatHull(ship.designId, atkEmp)?.let { ship to it }
+        val atkEmp = gameState.empires.firstOrNull { it.id == attackerId } ?: return null
+        val defEmp = gameState.empires.firstOrNull { it.id == defenderId } ?: return null
+        fun armedFleet(empire: Empire) = gameState.fleets.firstOrNull {
+            it.empireId == empire.id && it.originSystemId == systemId && it.targetSystemId == null && warshipStrength(it, empire) > 0
         }
-        if (rawAtkShips.isEmpty()) return null
+        val atkFleet = armedFleet(atkEmp) ?: return null
+        val defFleet = armedFleet(defEmp)
+        val sys = gameState.systems.firstOrNull { it.id == systemId }
+        val isNebula = sys?.nebula == true
+        val rawAtkShips = atkFleet.ships.mapNotNull { ship -> combatHull(ship.designId, atkEmp)?.let { ship to it } }
 
-        val atkFormation = atkFleet?.formation ?: BattleFormation.STANDARD
-        val atkAdmiral = atkEmp?.leaders?.firstOrNull { it.id == atkFleet?.admiralId && it.role == LeaderRole.ADMIRAL }
+        val atkFormation = atkFleet.formation
+        val atkAdmiral = atkEmp.leaders.firstOrNull { it.id == atkFleet.admiralId && it.role == LeaderRole.ADMIRAL }
         val govCombat = if (atkEmp.government == GovernmentType.AUTOCRACY) 0.20 else 0.0
         val admiralBonus = (atkAdmiral?.bonusVal ?: 0.0) * (1.0 + ((atkAdmiral?.level ?: 1) - 1) * 0.2)
         val atkMod = 1.0 + atkEmp.bonuses.combat + govCombat + admiralBonus + (if (atkFormation == BattleFormation.WEDGE) 0.20 else 0.0)
@@ -1750,13 +1748,13 @@ object GameEngine {
             )
         }
         val defFormation = defFleet?.formation ?: BattleFormation.STANDARD
-        val defMod = 1.0 + (defEmp?.bonuses?.combat ?: 0.0) + (if (defFormation == BattleFormation.WEDGE) 0.20 else 0.0)
+        val defMod = 1.0 + defEmp.bonuses.combat + (if (defFormation == BattleFormation.WEDGE) 0.20 else 0.0)
         val defDefMod = 1.0 + (if (defFormation == BattleFormation.PHALANX) 0.25 else 0.0)
         val rawDefShips = defFleet?.ships.orEmpty().mapNotNull { ship ->
-            defEmp?.let { combatHull(ship.designId, it) }?.let { ship to it }
+            combatHull(ship.designId, defEmp)?.let { ship to it }
         }
         rawDefShips.take(3).forEachIndexed { idx, (fs, hullDef) ->
-            val custom = defEmp?.customDesigns?.firstOrNull { it.id == fs.designId }
+            val custom = defEmp.customDesigns.firstOrNull { it.id == fs.designId }
             val hull = hullDef.id
             val baseAtk = custom?.attack ?: (hullDef.defaultSlots * 6)
             val baseDef = custom?.defense ?: (hullDef.defaultSlots * 4)

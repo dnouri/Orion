@@ -477,20 +477,9 @@ object OrderRules {
                 if (defenderId == actor.id) return RuleResult.Rejected(Reason.UNAVAILABLE)
                 val defender = world.empires.firstOrNull { it.id == defenderId }
                     ?: return RuleResult.Rejected(Reason.UNAVAILABLE)
-                val hasEscort = orbiting.any { GameEngine.warshipStrength(it, actor) > 0 }
-                if (!hasEscort) return RuleResult.Rejected(Reason.UNAVAILABLE)
-
                 val warWorld = if (GameEngine.isAtWar(actor, defender)) world
                 else updateDiplomacy(world, actor.id, defenderId, DiplomaticStatus.WAR, -100)
-                val combatWorld = warWorld.copy(
-                    fleets = warWorld.fleets.mapNotNull { fleet ->
-                        val warships = warWorld.empires.firstOrNull { it.id == fleet.empireId }?.let { owner ->
-                            fleet.ships.filter { GameEngine.isWarship(it.designId, owner) }
-                        }.orEmpty()
-                        if (warships.isEmpty()) null else fleet.copy(ships = warships)
-                    }
-                )
-                val combat = GameEngine.createCombatState(sys.id, actor.id, defenderId, combatWorld)
+                val combat = GameEngine.createCombatState(sys.id, actor.id, defenderId, warWorld)
                     ?: return RuleResult.Rejected(Reason.UNAVAILABLE)
                 RuleResult.Accepted(
                     warWorld.copy(activeCombat = combat),

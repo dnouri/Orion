@@ -237,6 +237,36 @@ class GameEngineHullResolutionTest {
     }
 
     @Test
+    fun civilianFleetsAlreadyInOrbitDoNotHideTheWarshipsAtAnArrival() {
+        val base = newWorld(humanCount = 2)
+        val attacker = base.empires.first().id
+        val defender = base.empires.last().id
+        val origin = home(base, attacker)
+        val target = home(base, defender)
+        val attackerEscort = design("design_escort_a", attacker, HullSize.CRUISER)
+        val defenderEscort = design("design_escort_d", defender, HullSize.CRUISER)
+        val attackerTender = design("design_tender_a", attacker, HullSize.TRANSPORT_SHIP)
+        val defenderTender = design("design_tender_d", defender, HullSize.TRANSPORT_SHIP)
+        val ready = atWar(base, attacker, defender)
+            .withDesign(attackerEscort).withDesign(defenderEscort).withDesign(attackerTender).withDesign(defenderTender)
+        val stationed = listOf(
+            stationedFleet("defender_tender", defender, target, defenderTender.id),
+            stationedFleet("defender_escort", defender, target, defenderEscort.id),
+            stationedFleet("attacker_tender", attacker, target, attackerTender.id)
+        )
+        fun arrive(designId: String): GameState = GameEngine.processNextTurn(ready.copy(
+            fleets = stationed + arrivingFleet("arrival", attacker, origin, target, designId)
+        )).nextState
+
+        val battle = arrive(attackerEscort.id).activeCombat
+        assertNotNull(battle)
+        assertEquals(listOf(attackerEscort.id, defenderEscort.id), battle!!.units.map { it.designId })
+        val unescorted = arrive(attackerTender.id)
+        assertNull(unescorted.activeCombat)
+        assertFalse(unescorted.fleets.any { it.id == "arrival" })
+    }
+
+    @Test
     fun combatConstructionExcludesCustomCiviliansAndUnknownDesigns() {
         var world = newWorld(humanCount = 2)
         val playerId = world.empires.first().id
