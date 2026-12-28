@@ -345,19 +345,41 @@ expect_exit 0 "an APK with a source stamp still installs"
 
 # Staging directories from runs earlier than a day get pruned; the current one stays.
 sandbox
-mkdir "$HOME/apps/orion/orion.stale"
-printf 'stale' > "$HOME/apps/orion/orion.stale/orion.apk"
-touch -d '2 days ago' "$HOME/apps/orion/orion.stale" "$HOME/apps/orion/orion.stale/orion.apk"
 export ORION_APK_SHA256="$FIXTURE_SHA"
 export ORION_SIGNER_CERT_SHA256="$GOOD_SIGNER"
 run_script "$SB/fixture.apk"
+expect_exit 0 "a first install creates a staging directory"
+stale_apk="$(last_opened_path)"
+stale_dir="${stale_apk%/*}"
+touch -d '2 days ago' "$stale_dir"
+run_script "$SB/fixture.apk"
 expect_exit 0 "local install with a stale staging directory exits 0"
-if [ ! -e "$HOME/apps/orion/orion.stale" ]; then
-  report_pass "the stale staging directory is pruned"
-else
-  report_fail "the stale staging directory is pruned"
-fi
+expect_file_absent "$stale_dir" "the stale staging directory is pruned"
 expect_staged_equals "$SB/fixture.apk" "the current staged APK survives the prune"
+
+sandbox
+stage_parent="$HOME/apps/orion"
+mkdir "$SB/link-target" "$stage_parent/orion.notes" "$stage_parent/orion.ABCDEFGH-J"
+printf 'keep' > "$stage_parent/orion.ABCDEFGHIJ"
+printf 'keep' > "$SB/link-target/marker"
+ln -s "$SB/link-target" "$stage_parent/orion.0123456789"
+touch -h -d '2 days ago' "$stage_parent"/orion.*
+export ORION_APK_SHA256="$FIXTURE_SHA"
+export ORION_SIGNER_CERT_SHA256="$GOOD_SIGNER"
+run_script "$SB/fixture.apk"
+expect_exit 0 "local install succeeds with aged unrelated staging entries"
+expect_file_present "$stage_parent/orion.ABCDEFGHIJ" "pruning preserves aged regular files with staging names"
+if [ -L "$stage_parent/orion.0123456789" ]; then
+  report_pass "pruning preserves aged symlinks with staging names"
+else
+  report_fail "pruning preserves aged symlinks with staging names"
+fi
+expect_file_present "$SB/link-target/marker" "pruning leaves symlink targets alone"
+if [ -d "$stage_parent/orion.notes" ] && [ -d "$stage_parent/orion.ABCDEFGH-J" ]; then
+  report_pass "pruning preserves aged directories that do not match the staging name"
+else
+  report_fail "pruning preserves aged directories that do not match the staging name"
+fi
 
 # Each run stages in a fresh unpredictable directory, so nothing outside
 # this script can pre-plant or predict the path Android will open.
@@ -373,6 +395,15 @@ if [ -n "$first_path" ] && [ -n "$second_path" ] && [ "$first_path" != "$second_
 else
   report_fail "each run stages in a fresh unpredictable directory"
 fi
+expect_file_present "$first_path" "a recent staging directory survives the next install"
+
+sandbox
+rmdir "$HOME/apps/orion" "$HOME/apps"
+export ORION_APK_SHA256="$FIXTURE_SHA"
+export ORION_SIGNER_CERT_SHA256="$GOOD_SIGNER"
+run_script "$SB/fixture.apk"
+expect_exit 0 "first install creates missing staging parents inside \$HOME"
+expect_staged_equals "$SB/fixture.apk" "the verified APK is staged under the newly created parents"
 
 # Staging privacy: termux-open canonicalizes the path it is given and
 # Android re-opens the file by path after the script exits, so a symlinked
@@ -413,6 +444,16 @@ run_script "$SB/fixture.apk"
 expect_nonzero "a symlinked parent of the staging directory fails"
 expect_out "resolves to" "a symlinked staging parent names the redirection"
 expect_no_log termux-open.log "a symlinked staging parent never opens the installer"
+
+sandbox
+mv "$HOME/apps" "$SB/saved-apps"
+mkdir "$SB/outside-home"
+ln -s "$SB/outside-home" "$HOME/apps"
+export ORION_APK_SHA256="$FIXTURE_SHA"
+export ORION_SIGNER_CERT_SHA256="$GOOD_SIGNER"
+run_script "$SB/fixture.apk"
+expect_nonzero "a staging parent redirected outside \$HOME fails"
+expect_file_absent "$SB/outside-home/orion" "a redirected staging parent creates no directory outside \$HOME"
 
 sandbox
 mv "$SB/home" "$SB/real-home"

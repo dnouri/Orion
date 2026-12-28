@@ -1,8 +1,11 @@
 package com.stellarorion.strategy.network
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -84,6 +87,56 @@ class MultiplayerLifecycleTest {
         val offlineGeneration = lifecycle.localGeneration()!!
         assertTrue(lifecycle.runLocal(offlineGeneration) { localChanges++ })
         assertEquals(1, localChanges)
+    }
+
+    @Test
+    fun tableClosingDuringOpenLetsCallerReleaseOpening() = runBlocking {
+        val lifecycle = MultiplayerLifecycleController()
+        val opening = lifecycle.beginOpening()
+
+        val opened = lifecycle.openOwned<FakeResource>(
+            opening = opening,
+            open = { throw CancellationException("Table is closed") },
+            transfer = { error("No table to transfer") },
+            close = { error("No table to close") }
+        )
+
+        assertFalse(opened)
+        assertTrue(lifecycle.releaseOpening(opening))
+        assertEquals(MultiplayerLifecycle.Closed(opening.generation), lifecycle.state.value)
+    }
+
+    @Test
+    fun callerCancellationPropagatesAndClosesResource() = runBlocking {
+        val lifecycle = MultiplayerLifecycleController()
+        val opening = lifecycle.beginOpening()
+        val openStarted = CompletableDeferred<Unit>()
+        val finishOpen = CompletableDeferred<Unit>()
+        val resource = FakeResource()
+        var openingReturned = false
+        val caller = async {
+            lifecycle.openOwned(
+                opening = opening,
+                open = {
+                    withContext(NonCancellable) {
+                        openStarted.complete(Unit)
+                        finishOpen.await()
+                    }
+                    resource
+                },
+                transfer = { error("Cancelled caller must not transfer the table") },
+                close = { it.closed = true }
+            )
+            openingReturned = true
+        }
+        openStarted.await()
+        caller.cancel()
+        finishOpen.complete(Unit)
+        caller.join()
+
+        assertTrue(caller.isCancelled)
+        assertFalse(openingReturned)
+        assertTrue(resource.closed)
     }
 
     @Test
