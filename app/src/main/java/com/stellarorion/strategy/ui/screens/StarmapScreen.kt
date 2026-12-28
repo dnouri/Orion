@@ -104,6 +104,15 @@ private fun knownPlanetOwner(gameState: GameState, planet: Planet, interaction: 
         is Knowledge.Known -> ownership.value?.value
     }
 
+internal fun systemInspectorTags(system: StarSystem, isExplored: Boolean, isLive: Boolean): List<String> = buildList {
+    if (isExplored) add(system.spectralClass.name)
+    if (system.isOrion) add("ORION")
+    if (system.nebula) add("NEBULA")
+    if (system.wormholeTargetId != null) add("WORMHOLE")
+    if (system.hasAsteroidBelt && isExplored) add("ASTEROID BELT")
+    if (isLive) system.guardian?.takeIf { !it.defeated }?.let { add("⚠ GUARDIAN: ${it.name} (PWR ${it.power})") }
+}
+
 @Composable
 fun StarmapScreen(
     gameState: GameState,
@@ -718,14 +727,7 @@ private fun SystemInspectorContent(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text("${system.name} System", style = MaterialTheme.typography.titleMedium, color = accent)
-                val tags = buildList {
-                    add(system.spectralClass.name)
-                    if (system.isOrion) add("ORION")
-                    if (system.nebula) add("NEBULA")
-                    if (system.wormholeTargetId != null) add("WORMHOLE")
-                    if (system.hasAsteroidBelt && isExplored) add("ASTEROID BELT")
-                    if (isLive) system.guardian?.takeIf { !it.defeated }?.let { add("⚠ GUARDIAN: ${it.name} (PWR ${it.power})") }
-                }.joinToString(" • ")
+                val tags = systemInspectorTags(system, isExplored, isLive).joinToString(" • ")
                 Text(tags, style = MaterialTheme.typography.labelMedium, fontSize = 10.sp, color = if (system.guardian?.defeated == false) OrionColors.CrimsonDanger else OrionColors.AmberGold)
             }
             if (onClose != null) {
