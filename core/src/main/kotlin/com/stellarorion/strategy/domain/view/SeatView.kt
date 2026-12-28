@@ -190,15 +190,24 @@ data class ShipStack(
 )
 
 @Serializable
+sealed interface FleetJourney {
+    @Serializable @SerialName("stationed") data object Stationed : FleetJourney
+    @Serializable @SerialName("unknown_transit") data object UnknownTransit : FleetJourney
+    @Serializable @SerialName("transit") data class Transit(
+        val to: BeaconId,
+        val x: Float,
+        val y: Float,
+        val progress: Int,
+        val totalTurns: Int,
+        val currentTurn: Int
+    ) : FleetJourney
+}
+
+@Serializable
 data class MyFleet(
     val id: FleetId,
     val from: BeaconId,
-    val to: BeaconId?,
-    val x: Float,
-    val y: Float,
-    val progress: Int,
-    val totalTurns: Int? = 1,
-    val currentTurn: Int = 0,
+    val journey: FleetJourney,
     val formation: BattleFormation,
     val exploring: Boolean,
     val admiral: LeaderId?,

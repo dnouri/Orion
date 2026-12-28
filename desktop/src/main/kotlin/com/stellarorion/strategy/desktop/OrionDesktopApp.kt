@@ -12,10 +12,12 @@ import com.stellarorion.strategy.domain.order.Order
 import com.stellarorion.strategy.domain.order.PlanetId
 import com.stellarorion.strategy.domain.view.BoardObservation
 import com.stellarorion.strategy.domain.view.BoardSource
+import com.stellarorion.strategy.domain.view.FleetJourney
 import com.stellarorion.strategy.domain.view.GuestSeat
 import com.stellarorion.strategy.domain.view.Knowledge
 import com.stellarorion.strategy.domain.view.MyDecision
 import com.stellarorion.strategy.domain.view.UiGameBoard
+import com.stellarorion.strategy.domain.view.statusText
 import com.stellarorion.strategy.domain.view.toUiGameBoard
 import com.stellarorion.strategy.network.Decision
 import com.stellarorion.strategy.network.DirectNet
@@ -1072,6 +1074,11 @@ class OrionDesktopFrame : JFrame("Stellar Orion 4X — Cross-Platform Desktop Ed
         }
         appendLine("\n=== OWN TURN DIGEST ===")
         state.lastTurnSummary.forEach { appendLine("- $it") }
+        observation?.ownFleets?.forEach { fleet ->
+            if (fleet.journey == FleetJourney.UnknownTransit) {
+                appendLine("- Task Force ${fleet.id.value.takeLast(4).uppercase()}: ${fleet.statusText(state.systems)}")
+            }
+        }
     }
 
     private fun observationAge(observation: BoardObservation?, systemId: String): ObservationAge {

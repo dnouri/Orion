@@ -42,8 +42,12 @@ import com.stellarorion.strategy.R
 import com.stellarorion.strategy.data.GameData
 import com.stellarorion.strategy.domain.engine.GameEngine
 import com.stellarorion.strategy.domain.model.*
+import com.stellarorion.strategy.domain.view.mapSystemId
+import com.stellarorion.strategy.domain.view.mergeableSystems
+import com.stellarorion.strategy.domain.view.statusText
 import com.stellarorion.strategy.ui.LocalAppStrings
 import com.stellarorion.strategy.ui.LocalBoardInteraction
+import com.stellarorion.strategy.ui.playerFleets
 import com.stellarorion.strategy.ui.theme.LocalHudAccent
 import com.stellarorion.strategy.ui.theme.MonoNumericStyle
 import com.stellarorion.strategy.ui.theme.OrionColors
@@ -402,17 +406,11 @@ fun FleetScreen(
 ) {
     val accent = LocalHudAccent.current
     val str = LocalAppStrings.current
-    val actionsEnabled = LocalBoardInteraction.current?.canOrder != false
+    val interaction = LocalBoardInteraction.current
+    val actionsEnabled = interaction?.canOrder != false
     val player = gameState.empires.firstOrNull { it.id == gameState.playerEmpireId }
-    val playerFleets = remember(gameState.fleets, gameState.playerEmpireId) {
-        gameState.fleets.filter { it.empireId == gameState.playerEmpireId }
-    }
-    val mergeableSystems = remember(playerFleets) {
-        playerFleets.filter { it.targetSystemId == null }
-            .groupBy { it.originSystemId }
-            .filter { it.value.size > 1 }
-            .keys.toList()
-    }
+    val playerFleets = interaction.playerFleets(gameState)
+    val mergeableSystems = remember(playerFleets) { playerFleets.mergeableSystems() }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(10.dp),
@@ -441,37 +439,41 @@ fun FleetScreen(
                 }
             }
         }
-        items(playerFleets, key = { it.id }) { fleet ->
-            val originName = gameState.systems.firstOrNull { it.id == fleet.originSystemId }?.name ?: fleet.originSystemId
-            val targetName = gameState.systems.firstOrNull { it.id == fleet.targetSystemId }?.name
-            val admiral = player?.leaders?.firstOrNull { it.id == fleet.admiralId }
+        items(playerFleets, key = { it.id.value }) { fleet ->
+            val mapSystem = fleet.mapSystemId
+            val admiral = player?.leaders?.firstOrNull { it.id == fleet.admiral?.value }
             Surface(color = OrionColors.PanelSlate, border = BorderStroke(1.dp, OrionColors.BorderSubtle), shape = RoundedCornerShape(10.dp)) {
                 Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Task Force ${fleet.id.takeLast(4).uppercase()}", fontWeight = FontWeight.Bold, color = accent)
+                            Text("Task Force ${fleet.id.value.takeLast(4).uppercase()}", fontWeight = FontWeight.Bold, color = accent)
                             if (admiral != null) {
                                 Text("${admiral.name} (Lv.${admiral.level})", style = MaterialTheme.typography.labelMedium, color = OrionColors.EmeraldSuccess)
                             }
                             Text(
-                                text = if (targetName != null) "En route: $originName -> $targetName (${fleet.progress}%)" else "Orbiting $originName Sector",
+                                text = fleet.statusText(gameState.systems),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = OrionColors.TextSecondary
                             )
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             OutlinedButton(
-                                onClick = { onToggleAutoExplore(fleet.id) },
+                                onClick = { onToggleAutoExplore(fleet.id.value) },
                                 enabled = actionsEnabled,
                                 modifier = Modifier.heightIn(min = 48.dp),
-                                border = BorderStroke(1.dp, if (fleet.autoExplore) OrionColors.EmeraldSuccess else OrionColors.BorderSubtle),
+                                border = BorderStroke(1.dp, if (fleet.exploring) OrionColors.EmeraldSuccess else OrionColors.BorderSubtle),
                                 contentPadding = PaddingValues(horizontal = 8.dp)
                             ) {
-                                Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(16.dp), tint = if (fleet.autoExplore) OrionColors.EmeraldSuccess else OrionColors.TextSecondary)
+                                Icon(Icons.Default.Explore, contentDescription = null, modifier = Modifier.size(16.dp), tint = if (fleet.exploring) OrionColors.EmeraldSuccess else OrionColors.TextSecondary)
                                 Spacer(Modifier.width(4.dp))
-                                Text(if (fleet.autoExplore) "Auto" else "Scout", fontSize = 11.sp, color = if (fleet.autoExplore) OrionColors.EmeraldSuccess else OrionColors.TextSecondary)
+                                Text(if (fleet.exploring) "Auto" else "Scout", fontSize = 11.sp, color = if (fleet.exploring) OrionColors.EmeraldSuccess else OrionColors.TextSecondary)
                             }
-                            OutlinedButton(onClick = { onJumpToSystemOnStarmap(fleet.targetSystemId ?: fleet.originSystemId) }, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 10.dp)) {
+                            OutlinedButton(
+                                onClick = { mapSystem?.let(onJumpToSystemOnStarmap) },
+                                enabled = mapSystem != null,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp)
+                            ) {
                                 Icon(Icons.Default.RocketLaunch, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Map", fontSize = 11.sp)
@@ -482,7 +484,7 @@ fun FleetScreen(
                         fleet.ships.forEach { s ->
                             Surface(color = OrionColors.SurfaceElevated, border = BorderStroke(1.dp, OrionColors.BorderSubtle), shape = RoundedCornerShape(6.dp)) {
                                 Text(
-                                    text = "${s.count}x ${GameData.shipDisplayName(s.designId, player?.customDesigns ?: emptyList()).uppercase()}${if (s.vetLevel > 0) " ★${s.vetLevel}" else ""}",
+                                    text = "${s.count}x ${s.label.uppercase()}${if (s.veteran > 0) " ★${s.veteran}" else ""}",
                                     style = MonoNumericStyle.copy(fontSize = 11.sp),
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                     color = OrionColors.AmberGold
@@ -493,7 +495,7 @@ fun FleetScreen(
                     Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         BattleFormation.entries.forEach { form ->
                             val active = fleet.formation == form
-                            FilterTabButton(form.displayName, active, enabled = actionsEnabled) { onSetFleetFormation(fleet.id, form) }
+                            FilterTabButton(form.displayName, active, enabled = actionsEnabled) { onSetFleetFormation(fleet.id.value, form) }
                         }
                     }
                 }

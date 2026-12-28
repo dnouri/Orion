@@ -19,6 +19,8 @@ class SeatViewValidatorTest {
     private val colony = view.ownColonies.single()
     private val home = view.surveys.single { it.at == colony.at }
     private val fleet = view.ownFleets.single()
+    private val transit = FleetJourney.Transit(view.sightings.single().at, 0.4f, 0.5f, 25, 4, 1)
+    private val moving = fleet.copy(journey = transit, canFightInOrbit = false)
     private val stranger = EmpireId("missing")
     private val absent = BeaconId("absent")
 
@@ -47,7 +49,7 @@ class SeatViewValidatorTest {
             view.copy(ownColonies = listOf(colony, colony)),
             view.copy(ownFleets = listOf(fleet, fleet)),
             view.copy(chart = view.chart.map { it.copy(x = Float.NaN) }),
-            withFleet(fleet.copy(y = Float.POSITIVE_INFINITY)),
+            withFleet(moving.copy(journey = transit.copy(y = Float.POSITIVE_INFINITY))),
             view.copy(others = view.others + view.me.card),
             view.copy(sightings = view.sightings + view.sightings.single())
         )
@@ -74,10 +76,26 @@ class SeatViewValidatorTest {
             view.copy(ownColonies = emptyList()),
             withColony(colony.copy(at = far.at)),
             withFleet(fleet.copy(from = absent)),
-            withFleet(fleet.copy(to = absent)),
+            withFleet(moving.copy(journey = transit.copy(to = absent))),
             withFleet(fleet.copy(admiral = LeaderId("missing"))),
             view.copy(sightings = listOf(FleetSighting(stranger, home.at))),
             view.copy(sightings = listOf(FleetSighting(view.me.card.id, home.at)))
+        )
+    }
+
+    @Test
+    fun measuredJourneysRequireTwoSurveysAndOnlyStationedFleetsCanFightInOrbit() {
+        val hidden = withFleet(moving).copy(surveys = listOf(home.copy(knownWormholeTo = null)), sightings = emptyList())
+        SeatViewValidator.validate(withFleet(moving))
+        SeatViewValidator.validate(hidden.copy(ownFleets = listOf(moving.copy(journey = FleetJourney.UnknownTransit))))
+        reject(
+            hidden,
+            withFleet(moving.copy(journey = transit.copy(progress = 101))),
+            withFleet(moving.copy(journey = transit.copy(totalTurns = 0))),
+            withFleet(moving.copy(journey = transit.copy(currentTurn = -1))),
+            withFleet(moving.copy(journey = transit.copy(currentTurn = 5))),
+            withFleet(moving.copy(canFightInOrbit = true)),
+            withFleet(fleet.copy(journey = FleetJourney.UnknownTransit, canFightInOrbit = true))
         )
     }
 

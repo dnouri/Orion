@@ -154,26 +154,23 @@ class SeatViewAdapterTest {
         val fleet = MyFleet(
             id = fleetId,
             from = BeaconId("home"),
-            to = BeaconId("target"),
-            x = 0.4f,
-            y = 0.45f,
-            progress = 35,
-            totalTurns = 4,
-            currentTurn = 2,
+            journey = FleetJourney.Transit(BeaconId("target"), 0.4f, 0.45f, progress = 35, totalTurns = 4, currentTurn = 2),
             formation = BattleFormation.WEDGE,
             exploring = true,
             admiral = LeaderId("leader_council"),
             ships = listOf(
                 ShipStack(design.id.value, spec.name.text, spec.hull, 3, 2, 17),
-                ShipStack("colony_ship", "Colony Ship", HullSize.COLONY_SHIP, 1, 0)
+                ShipStack("colony_ship", "Colony Ship", HullSize.COLONY_SHIP, 1, 0),
+                ShipStack("transport_ship", "Transport Ship", HullSize.TRANSPORT_SHIP, 2, 0)
             ),
-            canFightInOrbit = true,
+            canFightInOrbit = false,
             troopTransports = 2,
             colonyShips = 1
         )
+        val guard = fleet.copy(id = FleetId("guard"), journey = FleetJourney.Stationed, admiral = null, canFightInOrbit = true)
         val view = view(
             me = me,
-            chart = listOf(Beacon(BeaconId("home"), 0.4f, 0.45f)),
+            chart = listOf(Beacon(BeaconId("home"), 0.3f, 0.4f), Beacon(BeaconId("target"), 0.8f, 0.65f)),
             surveys = listOf(
                 survey(
                     id = "home",
@@ -185,10 +182,11 @@ class SeatViewAdapterTest {
                         base = null,
                         mega = null
                     )
-                )
+                ),
+                survey("target", "Target", listOf(sighting(PlanetId("far"), PlanetType.BARREN, null)), live = null)
             ),
             ownColonies = listOf(colony),
-            ownFleets = listOf(fleet),
+            ownFleets = listOf(fleet, guard),
             myDigest = listOf("Only my digest")
         )
 
@@ -196,8 +194,8 @@ class SeatViewAdapterTest {
         val state = board.gameState
         val adaptedEmpire = state.empires.single { it.id == myCard.id.value }
         val adaptedDesign = adaptedEmpire.customDesigns.single()
-        val adaptedFleet = state.fleets.single()
-        val adaptedColony = state.systems.single().planets.single()
+        val adaptedFleet = state.fleets.single { it.id == fleetId.value }
+        val adaptedColony = state.systems.single { it.id == "home" }.planets.single()
 
         assertEquals(99, board.revision)
         assertEquals(BoardSource.JOINED_ONLINE, board.source)
@@ -230,14 +228,20 @@ class SeatViewAdapterTest {
         assertEquals(
             listOf(
                 FleetShip(design.id.value, 3, 17, 2),
-                FleetShip("colony_ship", 1, 0, 0)
+                FleetShip("colony_ship", 1, 0, 0),
+                FleetShip("transport_ship", 2, 0, 0)
             ),
             adaptedFleet.ships
         )
-        assertEquals(
-            FleetCapabilities(canFightInOrbit = true, troopTransports = 2, colonyShips = 1),
-            board.observation.fleetCapabilities.getValue(fleetId)
-        )
+        val displayed = board.observation.ownFleets.single { it.id == fleetId }
+        assertFalse(displayed.canFightInOrbit)
+        val stationed = board.observation.ownFleets.single { it.id == guard.id }
+        assertTrue(stationed.canFightInOrbit)
+        assertEquals(2, stationed.troopTransports)
+        assertEquals(1, stationed.colonyShips)
+        assertEquals(2, displayed.troopTransports)
+        assertEquals(1, displayed.colonyShips)
+        assertEquals(fleet.journey, displayed.journey)
 
         assertEquals(myCard.id.value, adaptedColony.owner)
         assertEquals(16, adaptedColony.maxPopulation)

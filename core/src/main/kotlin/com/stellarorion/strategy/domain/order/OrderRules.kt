@@ -2,6 +2,7 @@ package com.stellarorion.strategy.domain.order
 
 import com.stellarorion.strategy.data.GameData
 import com.stellarorion.strategy.domain.engine.GameEngine
+import com.stellarorion.strategy.domain.engine.SystemVisibility
 import com.stellarorion.strategy.domain.engine.TurnResult
 import com.stellarorion.strategy.domain.model.*
 import kotlinx.serialization.Serializable
@@ -67,7 +68,12 @@ object OrderRules {
         return ActivePhase.STRATEGY to world.playerEmpireId
     }
 
-    fun apply(world: GameState, actorEmpireId: String, order: Order): RuleResult {
+    fun apply(
+        world: GameState,
+        actorEmpireId: String,
+        order: Order,
+        rememberedPlanets: Set<String> = emptySet()
+    ): RuleResult {
         val actor = world.empires.firstOrNull { it.id == actorEmpireId && it.isPlayer }
             ?: return RuleResult.Rejected(Reason.UNAVAILABLE)
         val (phase, ownerId) = activeDecision(world)
@@ -92,7 +98,7 @@ object OrderRules {
                 is Order.Colony -> applyColony(world, actor, order.id, order.op)
                 is Order.System -> applySystem(world, actor, order.id, order.op)
                 is Order.AtPlanet -> applyAtPlanet(world, actor, order.id, order.op)
-                is Order.Fleet -> applyFleet(world, actor, order.id, order.op)
+                is Order.Fleet -> applyFleet(world, actor, order.id, order.op, rememberedPlanets)
                 is Order.Contact -> applyContact(world, actor, order.other, order.op)
                 is Order.Ballot -> applyBallot(world, actor, order.resolution, order.aye)
                 Order.EndStrategyTurn -> applyEndStrategyTurn(world)
@@ -520,7 +526,9 @@ object OrderRules {
         }
     }
 
-    private fun applyFleet(world: GameState, actor: Empire, fleetId: FleetId, op: FleetOp): RuleResult {
+    private fun applyFleet(
+        world: GameState, actor: Empire, fleetId: FleetId, op: FleetOp, rememberedPlanets: Set<String>
+    ): RuleResult {
         val fleet = world.fleets.firstOrNull { it.id == fleetId.value }
             ?: return RuleResult.Rejected(Reason.UNAVAILABLE)
         if (fleet.empireId != actor.id) return RuleResult.Rejected(Reason.UNAVAILABLE)
@@ -543,13 +551,14 @@ object OrderRules {
                     totalTurns = travelTurns,
                     autoExplore = false
                 )
-                val routeSurveyed = origin != null && actor.id in origin.exploredBy && actor.id in dest.exploredBy
-                val notice = if (routeSurveyed) {
+                val next = replaceFleet(world, nextFleet)
+                val visibility = SystemVisibility(next, actor.id, rememberedPlanets)
+                val notice = if (visibility.knowsRoute(fleet.originSystemId, dest.id)) {
                     "Fleet dispatched. Turns to arrival: $travelTurns."
                 } else {
-                    "Fleet dispatched. Arrival time uncertain until the destination is surveyed."
+                    "Fleet dispatched. Destination and arrival time unknown."
                 }
-                RuleResult.Accepted(replaceFleet(world, nextFleet), OwnNotice(notice))
+                RuleResult.Accepted(next, OwnNotice(notice))
             }
             is FleetOp.Formation -> RuleResult.Accepted(
                 replaceFleet(world, fleet.copy(formation = op.value)),

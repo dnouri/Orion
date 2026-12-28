@@ -161,13 +161,18 @@ object SeatViewValidator {
         val admirals = view.me.council.filter { it.role == LeaderRole.ADMIRAL }.map { it.id }
         var hulls = 0
         for (fleet in view.ownFleets) {
-            checkPosition(fleet.x, fleet.y)
-            require(fleet.from in chart && (fleet.to == null || fleet.to in chart))
-            require(fleet.to != null || surveys[fleet.from]?.live != null)
+            require(fleet.from in chart)
+            require(!fleet.canFightInOrbit || fleet.journey == FleetJourney.Stationed)
+            when (val journey = fleet.journey) {
+                FleetJourney.Stationed -> require(surveys[fleet.from]?.live != null)
+                FleetJourney.UnknownTransit -> Unit
+                is FleetJourney.Transit -> {
+                    require(fleet.from in surveys && journey.to in surveys)
+                    checkPosition(journey.x, journey.y)
+                    require(journey.progress in 0..100 && journey.currentTurn in 0 until journey.totalTurns)
+                }
+            }
             require(fleet.admiral == null || fleet.admiral in admirals)
-            require(fleet.progress in 0..100 && fleet.currentTurn >= 0)
-            fleet.totalTurns?.let { require(it >= 1 && fleet.currentTurn <= it) }
-            if (fleet.to == null) require(fleet.totalTurns != null)
             require(fleet.ships.isNotEmpty())
             fleet.ships.index(designs.size + HullSize.entries.size) { it.designId }
             for (stack in fleet.ships) {

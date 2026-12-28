@@ -14,21 +14,15 @@ sealed interface Knowledge<out T> {
     data class Known<T>(val value: T) : Knowledge<T>
 }
 
-data class FleetCapabilities(
-    val canFightInOrbit: Boolean,
-    val troopTransports: Int,
-    val colonyShips: Int
-)
-
 /** A vacant planet has Known(null) ownership. A stale survey has Unknown ownership. */
 data class BoardObservation(
     val surveyedSystems: Set<BeaconId>,
     val liveSystems: Set<BeaconId>,
     val knownOwnership: Map<PlanetId, Knowledge<EmpireId?>>,
     val currentBiomes: Map<PlanetId, Knowledge<PlanetType>>,
-    val fleetCapabilities: Map<FleetId, FleetCapabilities>,
+    /** Includes fleets in unknown transit, which have no position on the map. */
+    val ownFleets: List<MyFleet>,
     val sightings: List<FleetSighting>,
-    val fleetArrivalEstimates: Map<FleetId, Int?> = emptyMap(),
     val campaignWinner: EmpireId? = null
 )
 
@@ -55,6 +49,7 @@ fun SeatView.toUiGameBoard(
     canMove: Boolean
 ): UiGameBoard {
     val myId = me.card.id.value
+    val beacons = chart.associateBy { it.id }
     val surveysBySystem = surveys.associateBy { it.at }
     val coloniesByPlanet = ownColonies.associateBy { it.id }
 
@@ -111,7 +106,7 @@ fun SeatView.toUiGameBoard(
         awaitingHotseatHandoff = false,
         empires = listOf(me.toEmpire()) + others.map { it.toContactStub() },
         systems = systems,
-        fleets = ownFleets.map { it.toFleet(myId) },
+        fleets = ownFleets.mapNotNull { it.toMapFleet(myId, beacons.getValue(it.from)) },
         activeCombat = battle,
         activeInvasion = landing,
         activeEvent = event,
@@ -138,15 +133,8 @@ fun SeatView.toUiGameBoard(
             liveSystems = surveys.filter { it.live != null }.mapTo(mutableSetOf()) { it.at },
             knownOwnership = ownership,
             currentBiomes = biomes,
-            fleetCapabilities = ownFleets.associate { fleet ->
-                fleet.id to FleetCapabilities(
-                    canFightInOrbit = fleet.canFightInOrbit,
-                    troopTransports = fleet.troopTransports,
-                    colonyShips = fleet.colonyShips
-                )
-            },
+            ownFleets = ownFleets,
             sightings = sightings.toList(),
-            fleetArrivalEstimates = ownFleets.associate { it.id to it.totalTurns },
             campaignWinner = public.winner
         )
     )
@@ -411,21 +399,28 @@ private fun ContactCard.toContactStub(): Empire = Empire(
     bonuses = RaceBonuses()
 )
 
-private fun MyFleet.toFleet(myId: String): Fleet = Fleet(
-    id = id.value,
-    empireId = myId,
-    x = x,
-    y = y,
-    targetSystemId = to?.value,
-    originSystemId = from.value,
-    progress = progress,
-    totalTurns = totalTurns ?: maxOf(1, currentTurn),
-    currentTurn = currentTurn,
-    ships = ships.map { FleetShip(it.designId, it.count, it.xp, it.veteran) },
-    formation = formation,
-    admiralId = admiral?.value,
-    autoExplore = exploring
-)
+private fun MyFleet.toMapFleet(myId: String, origin: Beacon): Fleet? {
+    val transit = when (val route = journey) {
+        FleetJourney.UnknownTransit -> return null
+        FleetJourney.Stationed -> null
+        is FleetJourney.Transit -> route
+    }
+    return Fleet(
+        id = id.value,
+        empireId = myId,
+        x = transit?.x ?: origin.x,
+        y = transit?.y ?: origin.y,
+        targetSystemId = transit?.to?.value,
+        originSystemId = from.value,
+        progress = transit?.progress ?: 100,
+        totalTurns = transit?.totalTurns ?: 1,
+        currentTurn = transit?.currentTurn ?: 1,
+        ships = ships.map { FleetShip(it.designId, it.count, it.xp, it.veteran) },
+        formation = formation,
+        admiralId = admiral?.value,
+        autoExplore = exploring
+    )
+}
 
 private fun SenatePanel.toSenateState(): SenateState = SenateState(
     nextSessionTurn = nextTurn,

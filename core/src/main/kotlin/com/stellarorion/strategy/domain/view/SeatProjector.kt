@@ -1,31 +1,12 @@
 package com.stellarorion.strategy.domain.view
 
 import com.stellarorion.strategy.data.GameData
-import com.stellarorion.strategy.domain.engine.GameEngine
+import com.stellarorion.strategy.domain.engine.SystemVisibility
+import com.stellarorion.strategy.domain.engine.observes
 import com.stellarorion.strategy.domain.model.*
 import com.stellarorion.strategy.domain.order.*
-import kotlin.math.hypot
 
 object SeatProjector {
-
-    fun currentlyObserved(world: GameState, actorEmpireId: String, sys: StarSystem): Boolean {
-        if (!world.settings.enableFogOfWar || sys.planets.any { it.owner == actorEmpireId }) return true
-        if (world.fleets.any { it.empireId == actorEmpireId && it.originSystemId == sys.id && it.targetSystemId == null }) {
-            return true
-        }
-        return world.systems.any { home ->
-            val ownsHere = home.planets.any { it.owner == actorEmpireId }
-            if (!ownsHere) false
-            else {
-                val range = if (home.planets.any { it.owner == actorEmpireId && it.buildings.contains(BuildingType.DEEP_SPACE_SCANNER) }) {
-                    GameData.SENSOR_RANGE_SCANNER
-                } else {
-                    GameData.SENSOR_RANGE_COLONY
-                }
-                hypot(home.x - sys.x, home.y - sys.y) <= range
-            }
-        }
-    }
 
     fun captureObservedBiomes(
         world: GameState,
@@ -36,7 +17,7 @@ object SeatProjector {
         for (empireId in seatToEmpire.values) {
             val known = next.getOrPut(empireId) { mutableMapOf() }
             for (sys in world.systems) {
-                if (currentlyObserved(world, empireId, sys)) {
+                if (world.observes(empireId, sys)) {
                     for (planet in sys.planets) {
                         known[planet.id] = planet.type
                     }
@@ -63,19 +44,11 @@ object SeatProjector {
         val isMyDecision = ownerId == empireId && phase != ActivePhase.FINISHED
 
         val myKnownBiomes = historicalBiomes[empireId].orEmpty()
-        val observedSystemIds = world.systems
-            .filter { currentlyObserved(world, empireId, it) }
-            .map { it.id }
-            .toSet()
-
+        val visibility = SystemVisibility(world, empireId, myKnownBiomes.keys)
         val publicSystems = world.systems.sortedBy { it.id }
         val chart = publicSystems.map { Beacon(BeaconId(it.id), it.x, it.y) }
-        val surveyed = publicSystems.filter { sys ->
-            sys.id in observedSystemIds || empireId in sys.exploredBy || sys.planets.any { it.id in myKnownBiomes }
-        }
-        val surveyedIds = surveyed.mapTo(mutableSetOf()) { it.id }
-        val surveys = surveyed.map { sys ->
-            val isObserved = sys.id in observedSystemIds
+        val surveys = publicSystems.filter { it.id in visibility.surveyed }.map { sys ->
+            val isObserved = sys.id in visibility.observed
             val planetSightings = sys.planets.map { planet ->
                 val visibleType = if (isObserved) planet.type else myKnownBiomes[planet.id]
                 val visibleMaxPop = if (isObserved) planet.maxPopulation else null
@@ -113,7 +86,7 @@ object SeatProjector {
                 scannedByMe = sys.anomalyScannedBy.contains(empireId),
                 belt = sys.hasAsteroidBelt,
                 live = liveSurvey,
-                knownWormholeTo = sys.wormholeTargetId?.takeIf { it in surveyedIds }?.let(::BeaconId)
+                knownWormholeTo = sys.wormholeTargetId?.takeIf { visibility.knowsRoute(sys.id, it) }?.let(::BeaconId)
             )
         }
 
@@ -142,45 +115,12 @@ object SeatProjector {
 
         val chartOrder = publicSystems.mapIndexed { index, system -> system.id to index }.toMap()
         val fleets = world.fleets.sortedWith(compareBy({ chartOrder[it.originSystemId] }, { it.empireId }, { it.id }))
-        val ownFleets = fleets.filter { it.empireId == empireId }.map { f ->
-            val stacks = f.ships.map { s ->
-                val hull = GameEngine.hullOf(s.designId, meEmp)
-                ShipStack(
-                    designId = s.designId,
-                    label = GameData.shipDisplayName(s.designId, meEmp.customDesigns),
-                    hull = hull,
-                    count = s.count,
-                    veteran = s.vetLevel,
-                    xp = s.xp
-                )
-            }
-            MyFleet(
-                id = FleetId(f.id),
-                from = BeaconId(f.originSystemId),
-                to = f.targetSystemId?.let(::BeaconId),
-                x = f.x,
-                y = f.y,
-                progress = f.progress,
-                totalTurns = f.totalTurns.takeIf {
-                    f.targetSystemId == null || (f.originSystemId in surveyedIds && f.targetSystemId in surveyedIds)
-                },
-                currentTurn = f.currentTurn,
-                formation = f.formation,
-                exploring = f.autoExplore,
-                admiral = f.admiralId?.let(::LeaderId),
-                ships = stacks,
-                canFightInOrbit = f.targetSystemId == null && GameEngine.warshipStrength(f, meEmp) > 0,
-                troopTransports = GameEngine.transportCount(f, meEmp),
-                colonyShips = f.ships.filter {
-                    GameEngine.hullOf(it.designId, meEmp) == HullSize.COLONY_SHIP
-                }.sumOf { it.count }
-            )
-        }
+        val ownFleets = fleets.filter { it.empireId == empireId }.map { it.toMyFleet(meEmp, visibility) }
 
         val sightings = fleets.filter { f ->
             f.empireId != empireId &&
                 f.targetSystemId == null &&
-                f.originSystemId in observedSystemIds
+                f.originSystemId in visibility.observed
         }.map { f ->
             FleetSighting(EmpireId(f.empireId), BeaconId(f.originSystemId))
         }.distinct()

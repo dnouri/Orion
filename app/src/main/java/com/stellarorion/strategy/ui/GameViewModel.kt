@@ -1712,7 +1712,7 @@ private fun localBoard(state: GameState, revision: Long = 0L): UiGameBoard = UiG
         liveSystems = emptySet(),
         knownOwnership = emptyMap(),
         currentBiomes = emptyMap(),
-        fleetCapabilities = emptyMap(),
+        ownFleets = state.localPlayerFleets(),
         sightings = emptyList()
     )
 )

@@ -51,13 +51,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.stellarorion.strategy.R
 import com.stellarorion.strategy.data.GameData
-import com.stellarorion.strategy.domain.engine.GameEngine
 import com.stellarorion.strategy.domain.model.*
 import com.stellarorion.strategy.domain.order.*
 import com.stellarorion.strategy.domain.view.*
 import com.stellarorion.strategy.ui.BoardInteraction
 import com.stellarorion.strategy.ui.LocalAppStrings
 import com.stellarorion.strategy.ui.LocalBoardInteraction
+import com.stellarorion.strategy.ui.playerFleets
 import com.stellarorion.strategy.ui.theme.LocalHudAccent
 import com.stellarorion.strategy.ui.theme.MonoNumericStyle
 import com.stellarorion.strategy.ui.theme.OrionColors
@@ -690,7 +690,7 @@ private fun SystemInspectorContent(
     }
 
     val scroll = rememberScrollState()
-    val playerFleets = gameState.fleets.filter { it.empireId == gameState.playerEmpireId }
+    val playerFleets = interaction.playerFleets(gameState)
     val playerEmpire = gameState.empires.firstOrNull { it.id == gameState.playerEmpireId }
     val online = interaction?.online == true
     val actionsEnabled = interaction?.canOrder != false
@@ -699,22 +699,10 @@ private fun SystemInspectorContent(
     }
     val isExplored = systemSurveyed(gameState, system, interaction)
     val isLive = systemLive(gameState, system, interaction)
-    val orbiting = playerFleets.filter { it.originSystemId == system.id && it.targetSystemId == null }
+    val orbiting = playerFleets.filter { it.stationedAt == system.id }
     val fleetInOrbit = orbiting.isNotEmpty()
-    val escortsInOrbit = if (online) {
-        orbiting.any { fleet ->
-            interaction?.board?.observation?.fleetCapabilities?.get(FleetId(fleet.id))?.canFightInOrbit == true
-        }
-    } else {
-        orbiting.any { fleet -> playerEmpire?.let { GameEngine.warshipStrength(fleet, it) > 0 } == true }
-    }
-    val transportsInOrbit = if (online) {
-        orbiting.sumOf { fleet ->
-            interaction?.board?.observation?.fleetCapabilities?.get(FleetId(fleet.id))?.troopTransports ?: 0
-        }
-    } else {
-        playerEmpire?.let { empire -> orbiting.sumOf { GameEngine.transportCount(it, empire) } } ?: 0
-    }
+    val escortsInOrbit = orbiting.any { it.canFightInOrbit }
+    val transportsInOrbit = orbiting.sumOf { it.troopTransports }
 
     Column(
         modifier = Modifier.fillMaxWidth().verticalScroll(scroll).padding(14.dp),
@@ -856,18 +844,7 @@ private fun SystemInspectorContent(
                             Text("Current ownership is unavailable. Settle, combat, and invasion are disabled.", color = OrionColors.TextSecondary, style = MaterialTheme.typography.labelSmall)
                         }
                         knownOwner == null -> {
-                            val colonyShipInOrbit = if (online) {
-                                orbiting.any { fleet ->
-                                    (interaction?.board?.observation?.fleetCapabilities?.get(FleetId(fleet.id))?.colonyShips ?: 0) > 0
-                                }
-                            } else {
-                                gameState.fleets.any { f ->
-                                    f.empireId == gameState.playerEmpireId && f.originSystemId == system.id && f.targetSystemId == null &&
-                                        f.ships.any { ship ->
-                                            playerEmpire?.let { GameEngine.hullOf(ship.designId, it) == HullSize.COLONY_SHIP } == true && ship.count > 0
-                                        }
-                                }
-                            }
+                            val colonyShipInOrbit = orbiting.any { it.colonyShips > 0 }
                             val guardianClear = !online || system.guardian?.defeated != false
                             Button(
                                 onClick = { onColonizePlanet(system.id, planet.id) },
@@ -964,8 +941,8 @@ private fun SystemInspectorContent(
         if (playerFleets.isNotEmpty()) {
             Text("${str.dispatchFleetTo} ${system.name.uppercase()}", style = MaterialTheme.typography.labelMedium, color = accent)
             playerFleets.forEach { fleet ->
-                val shipsSummary = fleet.ships.joinToString(", ") { "${it.count}x ${GameData.shipDisplayName(it.designId, playerEmpire?.customDesigns ?: emptyList())}" }
-                val alreadyHere = fleet.originSystemId == system.id && fleet.targetSystemId == null
+                val shipsSummary = fleet.ships.joinToString(", ") { "${it.count}x ${it.label}" }
+                val alreadyHere = fleet.stationedAt == system.id
                 Surface(
                     color = OrionColors.SurfaceElevated,
                     border = BorderStroke(1.dp, OrionColors.BorderSubtle),
@@ -980,14 +957,14 @@ private fun SystemInspectorContent(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(shipsSummary.ifBlank { "Scout Detachment" }, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
-                                    text = if (fleet.targetSystemId != null) "In Transit (${fleet.progress}%)" else "Stationed: ${gameState.systems.firstOrNull { it.id == fleet.originSystemId }?.name ?: fleet.originSystemId}",
+                                    text = fleet.statusText(gameState.systems),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = OrionColors.TextSecondary
                                 )
                             }
                             Button(
-                                onClick = { onDispatchFleet(fleet.id, system.id) },
-                                enabled = actionsEnabled && !alreadyHere && fleet.targetSystemId != system.id,
+                                onClick = { onDispatchFleet(fleet.id.value, system.id) },
+                                enabled = actionsEnabled && fleet.canDispatchTo(system.id),
                                 modifier = Modifier.heightIn(min = 48.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp)
                             ) {
@@ -1000,7 +977,7 @@ private fun SystemInspectorContent(
                             BattleFormation.entries.forEach { form ->
                                 val active = fleet.formation == form
                                 TextButton(
-                                    onClick = { onSetFleetFormation(fleet.id, form) },
+                                    onClick = { onSetFleetFormation(fleet.id.value, form) },
                                     enabled = actionsEnabled,
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                                     modifier = Modifier.height(30.dp)

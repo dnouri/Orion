@@ -202,7 +202,8 @@ class HostLedger(
         val actorEmpireId = seatToEmpire[seat]
             ?: return@withContext LedgerSubmitResult.Rejected(Reason.UNAVAILABLE, revision, seq)
 
-        when (val result = OrderRules.apply(curWorld, actorEmpireId, order)) {
+        val rememberedPlanets = historicalBiomes[actorEmpireId].orEmpty().keys
+        when (val result = OrderRules.apply(curWorld, actorEmpireId, order, rememberedPlanets)) {
             is RuleResult.Rejected -> {
                 lastSequence[seat] = seq
                 receipts = receipts - seat
