@@ -41,8 +41,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -396,9 +398,8 @@ class OrionDesktopFrame : JFrame("Stellar Orion 4X — Cross-Platform Desktop Ed
                     lease.advertise(configuration.label, hosted.localEndpoint.port)
                 }
                 lease.requestRender(hosted)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
             } catch (failure: Exception) {
+                if (failure is CancellationException && !currentCoroutineContext().isActive) throw failure
                 failConnection(lease, "Could not host table", failure)
             }
         }
@@ -429,9 +430,8 @@ class OrionDesktopFrame : JFrame("Stellar Orion 4X — Cross-Platform Desktop Ed
                 }
                 lease.observe(joined)
                 lease.requestRender(joined)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
             } catch (failure: Exception) {
+                if (failure is CancellationException && !currentCoroutineContext().isActive) throw failure
                 failConnection(lease, "Could not join table", failure)
             }
         }

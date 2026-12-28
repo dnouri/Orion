@@ -158,12 +158,21 @@ fi
 resolved_home=$(cd "$HOME" && pwd -P) || die "could not resolve \$HOME to a real directory"
 [ "$resolved_home" = "$HOME" ] || die "\$HOME resolves to $resolved_home, not to itself; refusing a redirected staging root"
 STAGE_PARENT="$HOME/apps/orion"
-mkdir -p "$STAGE_PARENT" || die "could not create the staging directory $STAGE_PARENT"
-resolved_stage=$(cd "$STAGE_PARENT" && pwd -P) || die "could not resolve the staging directory $STAGE_PARENT"
-[ "$resolved_stage" = "$STAGE_PARENT" ] || die "the staging directory $HOME/apps/orion resolves to $resolved_stage; refusing to stage through a symlinked path"
+for directory in "$HOME/apps" "$STAGE_PARENT"; do
+    if [ -L "$directory" ]; then
+        die "the staging path $directory resolves to $(readlink "$directory"); refusing to stage through a symlinked path"
+    fi
+    if [ ! -e "$directory" ]; then
+        mkdir "$directory" 2>/dev/null || [ -e "$directory" ] || die "could not create the staging directory $directory"
+    fi
+    resolved_dir=$(cd "$directory" && pwd -P) || die "could not resolve the staging directory $directory"
+    [ "$resolved_dir" = "$directory" ] || die "the staging directory $directory resolves to $resolved_dir; refusing to stage through a symlinked path"
+done
 # Android may still be reading a staged file from an install prompt opened
 # earlier today, so only remove staging directories older than a day.
-find "$STAGE_PARENT" -maxdepth 1 -name 'orion.*' -mtime +0 -exec rm -rf {} \; 2>/dev/null || true
+LC_ALL=C find "$STAGE_PARENT" -mindepth 1 -maxdepth 1 -type d \
+    -name 'orion.??????????' ! -name 'orion.*[!A-Za-z0-9]*' \
+    -mtime +0 -exec rm -rf {} \; 2>/dev/null || true
 STAGE_DIR=$(mktemp --directory "$STAGE_PARENT/orion.XXXXXXXXXX") || die "could not allocate a private staging directory in $STAGE_PARENT"
 STAGED_APK="$STAGE_DIR/orion.apk"
 cp "$SRC" "$STAGED_APK" || die "could not stage the APK at $STAGED_APK"

@@ -3,9 +3,11 @@ package com.stellarorion.strategy.network
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
 sealed interface MultiplayerLifecycle {
@@ -91,7 +93,8 @@ internal class MultiplayerLifecycleController {
                 }
             }
         } catch (cancelled: CancellationException) {
-            throw cancelled
+            if (!currentCoroutineContext().isActive) throw cancelled
+            false
         } catch (_: Exception) {
             false
         } finally {
