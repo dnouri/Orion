@@ -325,6 +325,8 @@ class HostLedgerTest {
                 assertEquals("An unknown shortcut must not change the immediate view", normalView, hiddenView)
                 assertEquals("An unknown shortcut must not change the receipt", normal.notice, hidden.notice)
                 assertNull(hiddenView.ownFleets.single().totalTurns)
+                assertEquals(target.id, hiddenView.ownFleets.single().to?.value)
+                assertTrue(hiddenView.surveys.none { it.at.value == target.id })
                 assertNull(hiddenView.surveys.single { it.at.value == fleet.originSystemId }.knownWormholeTo)
                 val normalBoard = normalView.toUiGameBoard(
                     normal.revision,
