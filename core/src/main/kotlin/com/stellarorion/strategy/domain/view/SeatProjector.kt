@@ -68,8 +68,9 @@ object SeatProjector {
             .map { it.id }
             .toSet()
 
-        val chart = world.systems.map { Beacon(BeaconId(it.id), it.x, it.y) }.sortedBy { it.id.value }
-        val surveyed = world.systems.filter { sys ->
+        val publicSystems = world.systems.sortedBy { it.id }
+        val chart = publicSystems.map { Beacon(BeaconId(it.id), it.x, it.y) }
+        val surveyed = publicSystems.filter { sys ->
             sys.id in observedSystemIds || empireId in sys.exploredBy || sys.planets.any { it.id in myKnownBiomes }
         }
         val surveyedIds = surveyed.mapTo(mutableSetOf()) { it.id }
@@ -116,7 +117,7 @@ object SeatProjector {
             )
         }
 
-        val ownColonies = world.systems.flatMap { sys ->
+        val ownColonies = publicSystems.flatMap { sys ->
             sys.planets.filter { it.owner == empireId }.map { p ->
                 MyColony(
                     id = PlanetId(p.id),
@@ -139,7 +140,9 @@ object SeatProjector {
             }
         }
 
-        val ownFleets = world.fleets.filter { it.empireId == empireId }.map { f ->
+        val chartOrder = publicSystems.mapIndexed { index, system -> system.id to index }.toMap()
+        val fleets = world.fleets.sortedWith(compareBy({ chartOrder[it.originSystemId] }, { it.empireId }, { it.id }))
+        val ownFleets = fleets.filter { it.empireId == empireId }.map { f ->
             val stacks = f.ships.map { s ->
                 val hull = GameEngine.hullOf(s.designId, meEmp)
                 ShipStack(
@@ -174,7 +177,7 @@ object SeatProjector {
             )
         }
 
-        val sightings = world.fleets.filter { f ->
+        val sightings = fleets.filter { f ->
             f.empireId != empireId &&
                 f.targetSystemId == null &&
                 f.originSystemId in observedSystemIds

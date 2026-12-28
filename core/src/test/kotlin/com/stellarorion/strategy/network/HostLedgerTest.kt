@@ -1,11 +1,9 @@
 package com.stellarorion.strategy.network
 
+import com.stellarorion.strategy.domain.engine.GameEngine
 import com.stellarorion.strategy.domain.model.*
 import com.stellarorion.strategy.domain.order.*
-import com.stellarorion.strategy.domain.view.Seat
-import com.stellarorion.strategy.domain.view.SeatProjector
-import com.stellarorion.strategy.domain.view.SeatView
-import com.stellarorion.strategy.domain.view.toUiGameBoard
+import com.stellarorion.strategy.domain.view.*
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -16,39 +14,73 @@ import kotlin.math.hypot
 class HostLedgerTest {
 
     @Test
-    fun ringOpeningDoesNotEncodeEmpireOrderAndKeepsGeometryConsistent() {
+    fun ringOpeningDoesNotEncodeEmpireOrderAndKeepsGeometryConsistent() = runBlocking {
         val seats = mapOf(
             Seat.HOST to RaceId.TERRAN,
             Seat.TWO to RaceId.PSILON,
             Seat.THREE to RaceId.DRACONIS
         )
-        val world = HostLedger.createNetworkGame(
-            seats,
-            GameSettings(
-                galaxySize = GalaxySize.MEDIUM,
-                galaxyShape = GalaxyShape.RING,
-                aiCount = 3,
-                randomEventsEnabled = false,
-                enableCrisis = false
-            ),
-            random = SecureRandom.getInstance("SHA1PRNG").apply { setSeed("ring-chart".toByteArray()) }
-        )
-        val homes = world.empires.map { empire ->
-            val home = world.systems.single { system -> system.planets.any { it.owner == empire.id } }
-            Triple(empire.id, home, (atan2(home.y - 0.5f, home.x - 0.5f).toDouble() + 2 * Math.PI) % (2 * Math.PI))
+        for (size in listOf(GalaxySize.SMALL, GalaxySize.MEDIUM)) {
+            HostLedger().use { ledger ->
+                val opening = ledger.startGame(
+                    seats,
+                    GameSettings(
+                        galaxySize = size, galaxyShape = GalaxyShape.RING, aiCount = 3,
+                        randomEventsEnabled = false, enableCrisis = true
+                    ),
+                    random = SecureRandom.getInstance("SHA1PRNG").apply { setSeed("ring-chart".toByteArray()) }
+                ) as LedgerStartResult.Started
+                val world = ledger.snapshotForLocalSave()!!
+                val empireOrder = world.empires.map { it.id }
+                val homes = empireOrder.map { empire ->
+                    world.systems.single { system -> system.planets.any { it.owner == empire } }
+                }
+                for ((seat, view) in opening.views) {
+                    val chart = view.chart.associateBy { it.id.value }
+                    val angles = homes.map { home ->
+                        val beacon = chart.getValue(home.id)
+                        (atan2(beacon.y - 0.5f, beacon.x - 0.5f).toDouble() + 2 * Math.PI) % (2 * Math.PI)
+                    }
+                    val clockwiseOrder = empireOrder.indices.sortedBy { angles[it] }.map { empireOrder[it] }
+                    assertNotEquals("$size ring enumerates empires in generation order", empireOrder, clockwiseOrder)
+                    assertNotEquals("$size ring enumerates empires in reverse order", empireOrder, clockwiseOrder.reversed())
+                    val sectorWidth = 2 * Math.PI / chart.size
+                    val unseen = homes.indices.filter { i -> view.surveys.none { it.at.value == homes[i].id } }
+                    assertTrue("$size $seat must have a hidden home outside its generation sector", unseen.any { i ->
+                        angles[i] !in i * sectorWidth..(i * sectorWidth + 0.25)
+                    })
+                    assertTrue("$size $seat must not put every home in the first sectors",
+                        unseen.any { angles[it] >= homes.size * sectorWidth })
+                    if (seat == Seat.HOST) {
+                        val guestHome = opening.views.getValue(Seat.TWO).ownColonies.single().at
+                        assertTrue("$size guest home must be unsurveyed", view.surveys.none { it.at == guestHome })
+                        assertFalse("$size guest home must not occupy the guest generation sector",
+                            angles[1] in sectorWidth..(sectorWidth + 0.25))
+                    }
+                    val mine = view.me.card.id.value
+                    val origin = view.ownFleets.single().from
+                    assertEquals(view.ownColonies.single().at, origin)
+                    assertEquals(homes[empireOrder.indexOf(mine)].id, origin.value)
+                    val expected = world.systems.filter { mine in it.exploredBy }.map { it.id }.toSet()
+                    assertEquals(expected, view.surveys.map { it.at.value }.toSet())
+                    assertTrue(view.surveys.all { it.live != null })
+                }
+                assertOpeningGeometry(world)
+                assertSameOpeningAfterReordering(ledger, opening, world)
+            }
         }
-        val empireOrder = world.empires.map { it.id }
-        val clockwiseOrder = homes.sortedBy { it.third }.map { it.first }
-        assertNotEquals("Ring positions must not enumerate empires in generation order", empireOrder, clockwiseOrder)
-        assertNotEquals("Ring positions must not enumerate empires in reverse generation order", empireOrder, clockwiseOrder.reversed())
+    }
 
+    private fun assertOpeningGeometry(world: GameState) {
         for (fleet in world.fleets) {
             val origin = world.systems.single { it.id == fleet.originSystemId }
             assertEquals("Fleet latitude must match its origin", origin.x, fleet.x)
             assertEquals("Fleet longitude must match its origin", origin.y, fleet.y)
         }
+        val empireIds = world.empires.map { it.id }
         for (system in world.systems) {
-            for (empireId in system.exploredBy) {
+            assertTrue(system.exploredBy.all { it in empireIds })
+            for (empireId in empireIds) {
                 val sensedByColony = world.systems.any { colony ->
                     val owned = colony.planets.any { it.owner == empireId }
                     if (!owned) false
@@ -59,19 +91,70 @@ class HostLedgerTest {
                         hypot(colony.x - system.x, colony.y - system.y) <= range
                     }
                 }
-                assertTrue("$empireId surveyed ${system.id} without a colony in sensor range", sensedByColony)
+                assertEquals("$empireId sensor coverage at ${system.id}", sensedByColony, empireId in system.exploredBy)
+            }
+        }
+    }
+
+    private suspend fun assertSameOpeningAfterReordering(
+        ledger: HostLedger,
+        opening: LedgerStartResult.Started,
+        world: GameState
+    ) {
+        val reversed = world.copy(systems = world.systems.reversed(), fleets = world.fleets.reversed())
+        val changed = ledger.startFromWorld(reversed, opening.seatToEmpire) as LedgerStartResult.Started
+        for ((seat, view) in opening.views) {
+            val other = changed.views.getValue(seat)
+            assertEquals(view.chart, other.chart)
+            assertEquals("$seat surveys", view.surveys.map { it.at }, other.surveys.map { it.at })
+            assertEquals("$seat colonies", view.ownColonies.map { it.at }, other.ownColonies.map { it.at })
+            assertEquals(view.ownFleets, other.ownFleets)
+            assertEquals(view.sightings, other.sightings)
+            assertEquals(view, other)
+            assertArrayEquals(opening.encodedViews.getValue(seat), changed.encodedViews.getValue(seat))
+        }
+    }
+
+    @Test
+    fun publicSystemListsShareTheChartOrderEvenWithMultipleHoldingsAndContacts() = runBlocking {
+        val seats = mapOf(Seat.HOST to RaceId.TERRAN, Seat.TWO to RaceId.PSILON)
+        val base = HostLedger.createNetworkGame(seats, GameSettings(aiCount = 2, enableFogOfWar = false))
+        val host = base.playerEmpireId
+        val outpost = base.systems.first { it.planets.all { p -> p.owner == null } }
+        val world = base.copy(
+            systems = base.systems.map { system ->
+                if (system != outpost) system else system.copy(planets = system.planets.map { it.copy(owner = host) })
+            },
+            fleets = base.fleets + base.fleets.single { it.empireId == host }.copy(
+                id = "second_fleet", originSystemId = outpost.id, x = outpost.x, y = outpost.y
+            )
+        )
+        HostLedger().use { ledger ->
+            val opening = ledger.startFromWorld(world, HostLedger.defaultEmpireIds(seats.keys)) as LedgerStartResult.Started
+            val view = opening.views.getValue(Seat.HOST)
+            assertTrue(view.ownColonies.map { it.at }.distinct().size > 1)
+            assertTrue(view.ownFleets.size > 1 && view.sightings.size > 1)
+            assertSameOpeningAfterReordering(ledger, opening, world)
+            val order = view.chart.map { it.id }
+            assertEquals(order, view.surveys.map { it.at })
+            for (locations in listOf(view.ownColonies.map { it.at }, view.ownFleets.map { it.from }, view.sightings.map { it.at })) {
+                assertEquals(locations.sortedBy { order.indexOf(it) }, locations)
             }
         }
     }
 
     @Test
-    fun crisisOpeningDoesNotMakePrivateSystemOrderThePublicChartOrder() {
+    fun crisisOpeningDoesNotMakePrivateSystemOrderThePublicChartOrder() = runBlocking {
+        for (size in listOf(GalaxySize.SMALL, GalaxySize.MEDIUM)) assertPrivateCrisisEntry(size)
+    }
+
+    private suspend fun assertPrivateCrisisEntry(size: GalaxySize) {
         val seats = mapOf(Seat.HOST to RaceId.TERRAN)
         val mapping = HostLedger.defaultEmpireIds(seats.keys)
         val opening = HostLedger.createNetworkGame(
             seats,
             GameSettings(
-                galaxySize = GalaxySize.SMALL,
+                galaxySize = size,
                 galaxyShape = GalaxyShape.RING,
                 aiCount = 0,
                 randomEventsEnabled = false,
@@ -79,7 +162,19 @@ class HostLedgerTest {
             ),
             random = SecureRandom.getInstance("SHA1PRNG").apply { setSeed("crisis-chart".toByteArray()) }
         )
-        val opened = com.stellarorion.strategy.domain.engine.GameEngine.processNextTurn(opening.copy(turn = 23)).nextState
+        HostLedger().use { ledger ->
+            val started = ledger.startFromWorld(opening, mapping) as LedgerStartResult.Started
+            assertFalse(started.views.getValue(Seat.HOST).public.crisisAnnounced)
+            assertSameOpeningAfterReordering(ledger, started, opening)
+        }
+        // A full colony cannot randomly grow a new citizen between the two simulations.
+        val beforeCrisis = opening.copy(turn = 23, systems = opening.systems.map { system ->
+            system.copy(planets = system.planets.map { if (it.owner == null) it else it.copy(maxPopulation = it.pops.size) })
+        })
+        val opened = GameEngine.processNextTurn(beforeCrisis).nextState
+        val otherEntry = GameEngine.processNextTurn(beforeCrisis.copy(systems = beforeCrisis.systems.reversed())).nextState
+        assertEquals(opening.systems.first().id, otherEntry.crisis.targetSystemId)
+        assertNotEquals(opened.crisis.targetSystemId, otherEntry.crisis.targetSystemId)
         val entry = opened.crisis.targetSystemId
         assertNotNull(entry)
         assertEquals(opened.systems.last().id, entry)
@@ -88,6 +183,8 @@ class HostLedgerTest {
         val reordered = opened.copy(systems = opened.systems.reversed())
         val reorderedView = SeatProjector.project(reordered, Seat.HOST, mapping, emptyMap())
         assertEquals("Private world order must not change the public chart", view.chart, reorderedView.chart)
+        assertEquals(view, reorderedView)
+        assertEquals(view, SeatProjector.project(otherEntry, Seat.HOST, mapping, emptyMap()))
         assertTrue(view.public.crisisAnnounced)
         assertTrue(view.sightings.none { it.owner.value == "emp_crisis" })
         assertTrue(view.ownFleets.none { it.id.value.startsWith("fleet_crisis") })
